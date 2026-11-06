@@ -226,7 +226,7 @@ namespace {
 // bytes +0x8..+0xf.
 std::atomic<uint64_t> IRCapRIP {0};
 #else
-thread_local uint64_t IRCapRIP = 0;
+thread_local std::atomic<uint64_t> IRCapRIP {0};
 #endif
 std::atomic<uint32_t> IRCapTaken {0};
 
@@ -422,14 +422,31 @@ void IRCapEmit(IREmitter* IREmit, const char* Stage, uint64_t GuestRIP, uint32_t
 
 } // namespace
 
+/* All three entry points are called unconditionally from the hot compile path
+ * (Core.cpp GenerateIR / CompileCode), so they must be inert AND touch nothing
+ * when the facility is disarmed, which is its state in every shipping build:
+ * FEX_MadeiraIRCapTarget is only ever written by InvalidationTracker when
+ * MADEIRA_IRCAP_RVA names a module that has just been mapped. A diagnostic must
+ * never be able to fault the emulator, so the target gate comes first and the
+ * storage below it is plain process-global atomics — no TLS, no allocation, no
+ * pointer to dereference. */
 extern "C" void FEX_MadeiraIRCapMark(uint64_t GuestRIP) {
-  IRCapRIP = GuestRIP;
+  if (!FEX_MadeiraIRCapTarget) {
+    return;
+  }
+  IRCapRIP.store(GuestRIP, std::memory_order_relaxed);
 }
 extern "C" void FEX_MadeiraIRCapClear() {
-  IRCapRIP = 0;
+  if (!FEX_MadeiraIRCapTarget) {
+    return;
+  }
+  IRCapRIP.store(0, std::memory_order_relaxed);
 }
 extern "C" uint64_t FEX_MadeiraIRCapCurrentRIP() {
-  return IRCapRIP;
+  if (!FEX_MadeiraIRCapTarget) {
+    return 0;
+  }
+  return IRCapRIP.load(std::memory_order_relaxed);
 }
 
 void PassManager::Run(IREmitter* IREmit) {

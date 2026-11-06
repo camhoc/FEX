@@ -21,6 +21,7 @@ $end_info$
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/JIT/JITClass.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/IosProfMap.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include <Interface/GDBJIT/GDBJIT.h>
 #include "Interface/IR/IR.h"
@@ -62,7 +63,19 @@ $end_info$
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
+
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+/* MADEIRA ml708: the dual-mapped JIT pool's RX range, defined in rpmalloc.c and published by the
+ * CPU module at process init (see AllocatorHooks.h). Zero until then. Used by the callret reset
+ * path below to reject host targets that cannot possibly be emitted code. */
+extern "C" {
+extern uintptr_t ios_fex_jit_pool_rx;
+extern uintptr_t ios_fex_jit_pool_end;
+}
+#endif
 
 /* iOS-Madeira ml622: mirror of rpmalloc's POD snapshot (rpmalloc.c). Declared here
  * rather than in a shared header because rpmalloc is C and vendored; keep the two
@@ -864,6 +877,209 @@ bool ContextImpl::CheckIfBlockIsCacheable(FEXCore::Core::InternalThreadState& Th
   return Thread.FrontendDecoder->CheckIfCacheable(Thread, reinterpret_cast<const uint8_t*>(GetGuestBase() + GuestRIP), GuestRIP, MaxInst);
 }
 
+/* ml900: process-wide JIT accumulators behind the periodic [fex-stats] line.
+ *
+ * Deliberately NOT FEXCore::SHMStats/ProfileStats: that path publishes into a shared-memory
+ * block mapped by a FEXServer process, and on iOS everything is one Mach task with no server,
+ * so ProfileStats produces nothing a device log can show. These are three relaxed counters
+ * bumped once per real compile and printed from the existing CB_SUMMARY cadence, so the cost
+ * is bounded by the compile rate, not the execution rate. */
+namespace MadeiraStats {
+std::atomic<uint64_t> BlocksCompiled {};
+std::atomic<uint64_t> GuestInstsCompiled {};
+std::atomic<uint64_t> HostCodeBytes {};
+/* 2026-09-19: unaligned-atomic fixups, bumped by ArchHelpers/Arm64.cpp (arm64
+ * hosts only — defined here so the [fex-stats] line can read them on every
+ * host). `ua_emu` counts accesses the handler performed itself, which includes
+ * the whole LSE atomic-memory class because no single instruction can replace
+ * one; `ua_patch` counts sites rewritten to plain access + barrier, which fault
+ * once and then cost nothing. A large, still-growing ua_emu is normal for a
+ * guest that spins on a misaligned lock word — it is not by itself a fault. */
+std::atomic<uint64_t> UnalignedAtomicEmulated {};
+std::atomic<uint64_t> UnalignedAtomicPatched {};
+} // namespace MadeiraStats
+
+} // namespace FEXCore::Context (ml930: reopened below — IosProfMap is its own
+  // top-level namespace and must not nest inside Context)
+
+#ifdef FEX_IOS_HOST
+/* ml930: the published host-PC -> guest-RIP map. Rationale and invariants live in
+ * IosProfMap.h; this is only the storage and the two hot-ish entry points.
+ *
+ * The ring is allocated LAZILY, on the first compile after the [prof] sampler has
+ * set Enable through the published header. A run with the profiler off therefore
+ * costs one relaxed load per COMPILE (not per execution) and zero bytes. */
+namespace FEXCore::IosProfMap {
+Header Hdr {
+  .Magic = FEX_IOSPROFMAP_MAGIC,
+  .Version = FEX_IOSPROFMAP_VERSION,
+  .EntrySize = sizeof(Block),
+  .Capacity = 0,
+};
+
+/* 64 K x 24 B = 1.5 MB, and only while the sampler is attached. Sized against the
+ * device log's steady state (~40 k live blocks): a wrap costs attribution of the
+ * OLDEST compiles only, and the sampler reports the wrap so the loss is never
+ * silent. Must stay a power of two — the slot index is a mask, not a modulo. */
+static constexpr uint32_t kCapacity = 64 * 1024;
+
+static std::atomic<uint32_t> AllocState {0}; // 0 = untried, 1 = in progress, 2 = done
+
+bool Enabled() {
+  if (Hdr.Entries) [[likely]] {
+    return true;
+  }
+  if (!Hdr.Enable.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  uint32_t Expected = 0;
+  if (!AllocState.compare_exchange_strong(Expected, 1, std::memory_order_acq_rel)) {
+    return Hdr.Entries != 0;
+  }
+  void* Ring = std::calloc(kCapacity, sizeof(Block));
+  if (!Ring) {
+    Hdr.AllocFailed.fetch_add(1, std::memory_order_relaxed);
+    AllocState.store(2, std::memory_order_release);
+    return false;
+  }
+  Hdr.Capacity = kCapacity;
+  /* Capacity before Entries, and a barrier between: the sampler validates
+   * Entries last, so it can never see a ring address with a zero capacity. */
+  std::atomic_thread_fence(std::memory_order_release);
+  Hdr.Entries = reinterpret_cast<uint64_t>(Ring);
+  AllocState.store(2, std::memory_order_release);
+  LogMan::Msg::EFmt("[prof-map] ml930 ring armed at {} ({} entries x {} B) — [prof] can now name JIT samples", Ring, kCapacity,
+                    (unsigned)sizeof(Block));
+  return true;
+}
+
+static inline uint16_t Sat16(uint32_t v) {
+  return v > 0xffff ? 0xffff : static_cast<uint16_t>(v);
+}
+
+void Record(uint64_t HostStart, uint64_t HostSize, uint64_t GuestRIP, uint32_t NumInst, uint32_t NumX87, uint32_t NumVec, uint32_t NumAtomic,
+            uint32_t NumTSO, uint32_t NumMem) {
+  Hdr.X87Ops.fetch_add(NumX87, std::memory_order_relaxed);
+  Hdr.VecOps.fetch_add(NumVec, std::memory_order_relaxed);
+  Hdr.AtomicOps.fetch_add(NumAtomic, std::memory_order_relaxed);
+  Hdr.TSOOps.fetch_add(NumTSO, std::memory_order_relaxed);
+  Hdr.MemOps.fetch_add(NumMem, std::memory_order_relaxed);
+  Hdr.GuestInsts.fetch_add(NumInst, std::memory_order_relaxed);
+  Hdr.HostBytes.fetch_add(HostSize, std::memory_order_relaxed);
+  Hdr.Blocks.fetch_add(1, std::memory_order_relaxed);
+
+  auto* Ring = reinterpret_cast<Block*>(Hdr.Entries);
+  if (!Ring || !HostStart || !HostSize) {
+    return;
+  }
+  const uint64_t Index = Hdr.Head.fetch_add(1, std::memory_order_relaxed);
+  Block& E = Ring[Index & (Hdr.Capacity - 1)];
+  /* HostStart is written LAST. The sampler rejects a zero HostStart, so a reader
+   * racing this write sees either the previous tenant or nothing — never a live
+   * host range paired with another block's RIP. */
+  E.HostSize = static_cast<uint32_t>(HostSize);
+  E.GuestRIP = static_cast<uint32_t>(GuestRIP);
+  E.NumInst = Sat16(NumInst);
+  E.NumX87 = Sat16(NumX87);
+  E.NumVec = Sat16(NumVec);
+  E.NumTSO = Sat16(NumTSO);
+  E.NumMem = Sat16(NumMem);
+  E.NumAtomic = Sat16(NumAtomic);
+  E.Reserved0 = 0;
+  std::atomic_thread_fence(std::memory_order_release);
+  E.HostStart = HostStart;
+}
+
+void ClearDispRegions() {
+  Hdr.DispatcherBegin = 0;
+  Hdr.DispatcherEnd = 0;
+  Hdr.NumDispRegions = 0;
+}
+
+void AddDispRegion(const char* Name, uint64_t Begin) {
+  if (!Begin || Hdr.NumDispRegions >= MaxDispRegions) {
+    return;
+  }
+  auto& R = Hdr.DispRegions[Hdr.NumDispRegions];
+  R.Begin = Begin;
+  size_t i = 0;
+  for (; Name[i] && i < sizeof(R.Name) - 1; ++i) {
+    R.Name[i] = Name[i];
+  }
+  R.Name[i] = 0;
+  ++Hdr.NumDispRegions;
+}
+
+void SetDispatcherRange(uint64_t Begin, uint64_t End) {
+  Hdr.DispatcherBegin = Begin;
+  Hdr.DispatcherEnd = End;
+}
+
+/* Built once from FEXCore::IR::GetName(), never from a hand-written opcode list:
+ * an out-of-date list would quietly under-count exactly the ops a codegen change
+ * just added, which is the one situation these counters exist for. */
+uint8_t ClassifyOp(FEXCore::IR::IROps Op) {
+  static uint8_t Table[FEXCore::IR::IROps::OP_LAST + 1];
+  static std::atomic<bool> Built {false};
+  if (!Built.load(std::memory_order_acquire)) {
+    for (unsigned i = 0; i <= FEXCore::IR::IROps::OP_LAST; ++i) {
+      const auto O = static_cast<FEXCore::IR::IROps>(i);
+      const std::string_view N = FEXCore::IR::GetName(O);
+      uint8_t C = 0;
+      /* LoweredX87 is IR.json's own "X87": true flag, so this set cannot drift
+       * from the emitter. The name test only adds the F64 reduced-precision
+       * lowering, which is not flagged but is still x87 work. */
+      if (FEXCore::IR::LoweredX87(O) || N.starts_with("F80") || N.starts_with("F64") || N.find("Stack") != std::string_view::npos) {
+        C |= OpIsX87;
+      }
+      if (N.size() > 1 && N[0] == 'V') {
+        C |= OpIsVec; // every vector op FEX names V*
+      }
+      if (N.find("Atomic") != std::string_view::npos || N.starts_with("CAS")) {
+        C |= OpIsAtomic;
+      }
+      if (N.ends_with("TSO")) {
+        C |= OpIsTSO; // LoadMemTSO / StoreMemTSO — what TSOEnabled costs
+      }
+      /* ml960: the DENOMINATOR for the TSO share. Every op that touches guest
+       * memory, named the way MemoryOps.cpp names them, so the TSO ops above are
+       * a strict subset ("LoadMemTSO" contains "LoadMem"). */
+      if (N.find("LoadMem") != std::string_view::npos || N.find("StoreMem") != std::string_view::npos || N.starts_with("MemSet") ||
+          N.starts_with("MemCpy")) {
+        C |= OpIsMem;
+      }
+      Table[i] = C;
+    }
+    Built.store(true, std::memory_order_release);
+  }
+  return Op <= FEXCore::IR::IROps::OP_LAST ? Table[Op] : 0;
+}
+} // namespace FEXCore::IosProfMap
+
+/* C-linkage handles for Source/Windows/WOW64/Module.cpp, which builds against the
+ * mingw SDK and has no FEXCore/Source include path. */
+extern "C" uint64_t ios_prof_map_header(void) {
+  return reinterpret_cast<uint64_t>(&FEXCore::IosProfMap::Hdr);
+}
+/* ml960: the ABI the published header speaks, so the one line the CPU module
+ * prints at publish time is enough to convict a half-updated pair of binaries —
+ * the sampler refuses a header whose version/entry size it does not share, and
+ * a refusal that only shows up as "all counters zero" is what this round is
+ * for. */
+extern "C" uint32_t ios_prof_map_abi_version(void) {
+  return FEX_IOSPROFMAP_VERSION;
+}
+extern "C" uint32_t ios_prof_map_entry_size(void) {
+  return static_cast<uint32_t>(sizeof(FEXCore::IosProfMap::Block));
+}
+extern "C" void ios_prof_map_set_guest(uint64_t GuestBase, uint32_t Bitness) {
+  FEXCore::IosProfMap::Hdr.GuestBase = GuestBase;
+  FEXCore::IosProfMap::Hdr.Bitness = Bitness;
+}
+#endif
+
+namespace FEXCore::Context { // ml930: reopened
+
 /* iOS-Madeira ml623: targeted IR capture (PassManager.cpp). FEX_MadeiraIRCapTarget is the
  * absolute guest address of the ONE instruction under investigation, published by the
  * Windows-side InvalidationTracker at module load. The decode loop below marks the
@@ -1280,6 +1496,58 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
 
   auto CompiledCode = Thread->CPUBackend->CompileCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
 
+  /* ml900: [fex-stats] accumulators. Three relaxed adds on the compile path (which already costs
+   * microseconds), no allocation, no formatting -- the printing happens in the CB_SUMMARY block.
+   *
+   * These are the four numbers a next-run log needs in order to judge a JIT setting change
+   * without a profiler: how many blocks were really compiled, how many guest instructions went
+   * into them (=> instructions per block, which is what Multiblock/MaxInst move), and how many
+   * host bytes came out (=> host bytes per guest instruction, which is what TSO and
+   * X87ReducedPrecision move). ProfileStats/SHMStats cannot be used for this on iOS: it needs a
+   * FEXServer to map the shared stats block, and there is none in this process. */
+  MadeiraStats::BlocksCompiled.fetch_add(1, std::memory_order_relaxed);
+  MadeiraStats::GuestInstsCompiled.fetch_add(TotalInstructions, std::memory_order_relaxed);
+  MadeiraStats::HostCodeBytes.fetch_add(DebugData->HostCodeSize, std::memory_order_relaxed);
+
+#ifdef FEX_IOS_HOST
+  /* ml930: publish this block's host range, its guest RIP and its op mix for the
+   * [prof] sampler (IosProfMap.h). Gated on the sampler having attached, so a
+   * profiler-less run pays ONE relaxed load here and nothing else. The IR walk is
+   * on the compile path — which already costs microseconds — never on the
+   * execution path, and each op is a single table lookup.
+   *
+   * CompiledCode.BlockBegin is the FINAL RX address: JIT.cpp:1351-1356 rebases it
+   * by Delta after the block is migrated into the CodeBuffer, so this is the same
+   * namespace the sampler's host PC is in. */
+  if (FEXCore::IosProfMap::Enabled() && CompiledCode.BlockBegin && CompiledCode.Size) {
+    uint32_t NX87 = 0, NVec = 0, NAtomic = 0, NTSO = 0, NMem = 0;
+    for (auto [BlockNode, BlockHeader] : IRView->GetBlocks()) {
+      for (auto [CodeNode, IROp] : IRView->GetCode(BlockNode)) {
+        /* ml960: a bitmask — the classes overlap (a TSO access is also a memory
+         * access), so each property is counted on its own. */
+        const uint8_t C = FEXCore::IosProfMap::ClassifyOp(IROp->Op);
+        if (C & FEXCore::IosProfMap::OpIsX87) {
+          ++NX87;
+        }
+        if (C & FEXCore::IosProfMap::OpIsVec) {
+          ++NVec;
+        }
+        if (C & FEXCore::IosProfMap::OpIsAtomic) {
+          ++NAtomic;
+        }
+        if (C & FEXCore::IosProfMap::OpIsTSO) {
+          ++NTSO;
+        }
+        if (C & FEXCore::IosProfMap::OpIsMem) {
+          ++NMem;
+        }
+      }
+    }
+    FEXCore::IosProfMap::Record(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, GuestRIP, TotalInstructions, NX87,
+                                NVec, NAtomic, NTSO, NMem);
+  }
+#endif
+
   /* ml623: the final arm of the capture -- the host bytes actually emitted for the
    * target instruction, bounded to [its HostEntryOffset, the next one). This is the
    * arm that separates "the emitter dropped it" from "SMC/cache/alias lifetime rewrote
@@ -1527,6 +1795,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    * reached via its x64 fast-forward sequence -- preserves the x4/x5 varargs contract that
    * the emulation round trip destroys; see Module.S). Same change-detection pattern as
    * [cb-entry] below: CompileBlock runs often enough to notice promptly. */
+#ifdef FEX_IOS_HOST
   {
     static uint64_t FfsLastCount = 0;
     static uint32_t FfsReports = 0;
@@ -1555,14 +1824,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 #endif
 
-  /* iOS-Madeira: refuse to compile obviously-invalid guest RIPs. After a
-   * NULL-vtable virtual call (`call [rax+8]` with rax=0), control flow
-   * lands at RIP=0x8, which then loops compiling thousands of garbage
-   * blocks before SEH unwinds. Returning 0 here raises C0000005 to the
-   * guest immediately so the first AV is the only AV. */
+#endif
+
+  // A null native return target loses the guest fault location and bypasses
+  // JIT exception reconstruction. Let the executable-range checked decoder
+  // emit its normal NoExecOp instead, just as for any other unmapped address.
   if (GuestRIP < 0x10000) {
-    LogMan::Msg::IFmt("[iOS] CompileBlock: REFUSING low/invalid RIP={:#x}", GuestRIP);
-    return 0;
+    const char* FaultPath = std::getenv("MADEIRA_LOW_RIP_FAULT");
+    if (FaultPath && FaultPath[0] == '0') return 0;
+    static std::atomic<uint32_t> LowRipReports {0};
+    if (LowRipReports.fetch_add(1, std::memory_order_relaxed) < 8)
+      LogMan::Msg::IFmt("[low-rip-fault] ml1160 checked guest decode rip={:#x}", GuestRIP);
   }
 
 #ifdef FEX_IOS_HOST
@@ -1904,6 +2176,41 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       }
       /* Tier-1 reset to DefaultLocation, matching CallRetStack::HandleAccessViolation. */
       Frame->State.callret_sp = default_loc;
+
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+      /* MADEIRA ml708: REJECT NON-POOL HOST TARGETS ON THE RESET PATH.
+       *
+       * Every 16-byte callret frame is {guest_rip, host_code_ptr}, and the host half is a raw
+       * branch target (an intra-block `adr(&l_CallReturn)` label). After a reset the next pop
+       * reads whatever bytes happen to sit at DefaultLocation -- a frame this thread abandoned
+       * long ago, or, if the pointer had walked into a neighbouring mapping, bytes that were
+       * never a callret frame at all. A host half that is not inside the JIT pool can only ever
+       * be wrong: a sub-4GB value or a value inside the guest window is a GUEST address, and
+       * branching to one executes at `rip` instead of `GuestBase + rip`.
+       *
+       * So validate the frames the reset is about to expose and zero any that fail: a {0, 0}
+       * frame can never satisfy BranchOps' `sub TMP1, popped_rip, RipReg` compare, so the RET
+       * falls through to the L1 lookup, which is always correct. Nothing is branched to. */
+      if (ios_fex_jit_pool_rx && ios_fex_jit_pool_end) {
+        static volatile uint32_t reject_cnt = 0;
+        for (int i = 0; i < 4; ++i) {
+          uint64_t* Entry = reinterpret_cast<uint64_t*>(default_loc + i * 0x10);
+          const uint64_t EntryRip = Entry[0];
+          const uint64_t EntryHost = Entry[1];
+          if (!EntryRip && !EntryHost) {
+            continue;
+          }
+          if (EntryHost >= ios_fex_jit_pool_rx && EntryHost < ios_fex_jit_pool_end) {
+            continue;
+          }
+          if (__sync_add_and_fetch(&reject_cnt, 1) <= 16) {
+            LogMan::Msg::EFmt("[callret] rejected non-pool target host=0x{:x} rip=0x{:x}", EntryHost, EntryRip);
+          }
+          Entry[0] = 0;
+          Entry[1] = 0;
+        }
+      }
+#endif
     }
   }
 
@@ -1963,15 +2270,74 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     static volatile uint64_t g_cb_last_summary_total = 0;
     static volatile uint64_t g_cb_hot_rip = 0;
     static volatile uint64_t g_cb_hot_rip_count = 0;
-    if (GuestRIP == g_cb_hot_rip) {
-      __sync_add_and_fetch(&g_cb_hot_rip_count, 1);
-    } else if (g_cb_hot_rip_count == 0) {
-      g_cb_hot_rip = GuestRIP;
-      __sync_add_and_fetch(&g_cb_hot_rip_count, 1);
-    } else {
-      __sync_sub_and_fetch(&g_cb_hot_rip_count, 1);
+    /* MADEIRA ml920: this estimator was reporting a fossil.
+     *
+     * Two bugs, one line apart. (1) The `== 0` test and the `__sync_sub_and_fetch` below it were
+     * separate operations on a counter every guest thread writes, so two threads that both observed
+     * 1 both decremented and the *unsigned* counter wrapped to ~1.8e19. After that the candidate
+     * could never be displaced (the weight never returns to 0 again) and `hottest_rip` stayed
+     * whatever RIP happened to be current at the moment of the wrap, forever. (2) The field was
+     * printed as `repeats~`, which it never was: Boyer-Moore's counter is the candidate's WEIGHT
+     * (hits minus misses), a lower bound on nothing unless the candidate is an actual majority. It
+     * was read as a visit count at least once. Decrement with a saturating CAS, and name it.
+     *
+     * The estimator stays deliberately lock-free and approximate: a lost race just picks a
+     * different candidate, which is fine for a hint. `[prof]` is what decides anything. */
+    /* MADEIRA ml990: THIS ESTIMATOR IS DIAGNOSTIC AND IT WAS NOT FREE.
+     *
+     * It runs on EVERY C++ CompileBlock dispatch -- which is every inline-L1
+     * miss, measured at 42-65 k/s in [fex-stats] -- and every iteration does a
+     * bus-locked RMW on one of two process-wide words that every guest thread
+     * writes. That is a cache line ping-ponging between cores tens of thousands
+     * of times a second to maintain a HINT whose own comment says "`[prof]` is
+     * what decides anything".
+     *
+     * Behind MADEIRA_DIAG now. The two numbers that are actually load-bearing
+     * -- dispatches and real compiles -- survive below, and they are batched
+     * per thread so the shipping build pays one un-contended thread-local
+     * increment per dispatch instead of two contended global ones. */
+    static const bool CbCensus = [] {
+      const char* Env = getenv("MADEIRA_DIAG");
+      return Env && *Env && Env[0] != '0';
+    }();
+    if (CbCensus) {
+      if (GuestRIP == g_cb_hot_rip) {
+        __sync_add_and_fetch(&g_cb_hot_rip_count, 1);
+      } else {
+        uint64_t Weight = g_cb_hot_rip_count;
+        while (true) {
+          if (Weight == 0) {
+            // Claim the empty slot. A racing claimant simply wins instead.
+            g_cb_hot_rip = GuestRIP;
+            __sync_add_and_fetch(&g_cb_hot_rip_count, 1);
+            break;
+          }
+          const uint64_t Prev = __sync_val_compare_and_swap(&g_cb_hot_rip_count, Weight, Weight - 1);
+          if (Prev == Weight) {
+            break;
+          }
+          Weight = Prev;
+        }
+      }
     }
-    uint64_t total = __sync_add_and_fetch(&g_cb_total, 1);
+    /* ml990: BATCHED. The dispatch count is the L1-miss rate the tuning
+     * questions are asked in (see cpp_dispatch/s in [fex-stats]), so it stays
+     * on unconditionally -- but a shared counter incremented 65 k times a
+     * second across ~40 threads is a contention artefact in the very
+     * measurement it feeds. Count thread-locally and publish a batch; the
+     * global is then only touched once per kCbBatch dispatches per thread, and
+     * a rate averaged over 10 s cannot tell the difference. */
+    /* 2026-09-25: NO `thread_local` IN THIS MODULE. The batch counter above
+     * was one, and it took every program down at start: implicit TLS in a PE
+     * DLL is reached through TEB->ThreadLocalStoragePointer, this function
+     * runs while the emulator initialises a thread -- before the loader has
+     * given that thread its TLS vector -- so the access was
+     * `ldr x9, [NULL, idx, lsl #3]`. A statistics counter does not need to be
+     * exact: a plain, unlocked increment of the shared word costs no bus lock,
+     * can at worst lose a count under contention, and a rate averaged over
+     * 10 s cannot tell. */
+    uint64_t total = g_cb_total + 1;
+    g_cb_total = total;
     if ((total - g_cb_last_summary_total) >= 16384) {
       g_cb_last_summary_total = total;
       uint64_t reals = g_cb_real_compiles;
@@ -1984,8 +2350,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
        * pointer), the emitted probe reads the iOS-emulated zero page and
        * silently misses every time — no crash, pure 60us tax per lookup. */
       auto* T = Frame ? Frame->Thread : nullptr;
+      if (CbCensus)
       LogMan::Msg::EFmt("[CB_SUMMARY] total={} real_compiles={} cache_hits={} "
-                        "hit_rate={}%  hottest_rip≈0x{:x} repeats~{} "
+                        "hit_rate={}%  hottest_rip≈0x{:x} hot_weight={} "
                         "L1ptr=0x{:x} L1mask=0x{:x} cacheL1=0x{:x}",
                         total, reals,
                         total - reals,
@@ -1994,6 +2361,111 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
                         Frame ? Frame->State.L1Pointer : 0,
                         Frame ? Frame->State.L1Mask : 0,
                         (T && T->LookupCache) ? T->LookupCache->GetL1Pointer() : 0);
+
+      /* ml900: [fex-stats] -- the JIT's own shape, on a ~10s wall clock rather than on the
+       * CompileBlock cadence, so two runs can be compared at equal elapsed time even when one
+       * of them compiles far more.
+       *
+       * What each number is for, and what moves it:
+       *   blocks/s + insts/blk : Multiblock and MaxInst. A low insts/blk with Multiblock on
+       *                          means the frontend keeps hitting terminators (or the guest is
+       *                          call-heavy), and raising MaxInst will not help.
+       *   host_b/inst          : how much ARM64 one x86 instruction costs. TSO emulation and
+       *                          X87ReducedPrecision both show up here, and it is the only
+       *                          figure that says whether a codegen setting did anything.
+       *   cpp_dispatch/s       : C++ CompileBlock entries per second. These are dispatcher
+       *                          round-trips that the emitted inline L1 probe failed to
+       *                          resolve; at a 99% hit rate they are pure overhead and their
+       *                          RATE (not the hit rate) is the number that matters.
+       * All three counters are process-wide and monotonic, so a reader can also difference two
+       * consecutive lines. */
+      {
+        static std::atomic<uint64_t> LastStatsNs {0};
+        static std::atomic<uint64_t> LastStatsBlocks {0};
+        static std::atomic<uint64_t> LastStatsTotal {0};
+        static std::atomic<uint64_t> LastStatsReals {0};
+        const uint64_t NowNs = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        uint64_t Last = LastStatsNs.load(std::memory_order_relaxed);
+        // First arrival seeds the baseline instead of printing a rate measured against the epoch.
+        // The CAS makes exactly one thread own each window; losers simply skip this line.
+        const bool DueAndWon = Last != 0 && (NowNs - Last) >= 10'000'000'000ULL &&
+                               LastStatsNs.compare_exchange_strong(Last, NowNs, std::memory_order_relaxed);
+        if (Last == 0) {
+          LastStatsNs.compare_exchange_strong(Last, NowNs, std::memory_order_relaxed);
+          LastStatsBlocks.store(MadeiraStats::BlocksCompiled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+          LastStatsTotal.store(total, std::memory_order_relaxed);
+          LastStatsReals.store(reals, std::memory_order_relaxed);
+        } else if (DueAndWon) {
+          const uint64_t ElapsedMs = (NowNs - Last) / 1'000'000ULL;
+          const uint64_t Blocks = MadeiraStats::BlocksCompiled.load(std::memory_order_relaxed);
+          const uint64_t Insts = MadeiraStats::GuestInstsCompiled.load(std::memory_order_relaxed);
+          const uint64_t HostBytes = MadeiraStats::HostCodeBytes.load(std::memory_order_relaxed);
+          const uint64_t BlockDelta = Blocks - LastStatsBlocks.exchange(Blocks, std::memory_order_relaxed);
+          const uint64_t DispatchDelta = total - LastStatsTotal.exchange(total, std::memory_order_relaxed);
+          const uint64_t RealDelta = reals - LastStatsReals.exchange(reals, std::memory_order_relaxed);
+          /* ml990: THE NUMBER THAT DECIDES WHETHER A BOUNDED L2 IS WORTH BUILDING.
+           *
+           * Every C++ dispatch is an inline-L1 miss (DisableL2Cache is on, so
+           * Dispatcher.cpp emits `b(&NoBlock)` where the L2 walk would be, and
+           * there is no second tier to catch it). Of those dispatches, the ones
+           * that did NOT end in a real compile are blocks the process had
+           * already compiled and that only the locked C++ L3 map could find --
+           * i.e. exactly the traffic an L2 would absorb, and exactly the
+           * traffic that pays SpillStaticRegs + a shared read lock + a
+           * robin_map probe for nothing.
+           *
+           * l1_miss_l3hit/s is therefore the upper bound on what restoring an
+           * L2 could recover, in units anyone can act on, and it is free: both
+           * inputs were already being counted. */
+          const uint64_t L3Only = (DispatchDelta > RealDelta) ? (DispatchDelta - RealDelta) : 0;
+          /* ml990: WHAT DID DynamicL1Cache ACTUALLY GROW TO?
+           *
+           * The growth heuristic doubles CurrentL1Entries on L2/L3 hit rate
+           * and halves it when the rate falls, capped at MAX_L1_ENTRIES
+           * (128 K on iOS), but nothing ever reported where it settled -- so
+           * "is the L1 the right size" had no data behind it. State.L1Mask is
+           * the value the emitted probe ANDs with, i.e. (sets-1) pre-scaled to
+           * a byte offset, so entries = (mask/set_bytes + 1) * ways. This is
+           * the reporting thread's own cache, which is representative but not
+           * a fleet number; a thread that has just started shows the 8 K
+           * minimum. */
+          const uint64_t L1MaskNow = Frame ? Frame->State.L1Mask : 0;
+          const uint64_t L1SetBytes = LookupCache::L1_SET_BYTES;
+          const uint64_t L1Entries = L1MaskNow ? ((L1MaskNow / L1SetBytes) + 1) * LookupCache::L1_WAYS : 0;
+          /* ml1100: THE NUMBER THAT EXPLAINS blocks/s, and the one this line was missing.
+           *
+           * A code-buffer rotation throws away every block in the outgoing buffer — the new
+           * buffer gets a brand-new empty GuestToHostMap — so the steady-state compile rate is
+           * not "how much new code the program reached", it is "buffer size / rotation period".
+           * A 32-minute device session makes that arithmetic exact: 4,911,610 blocks x 54 insts
+           * x 18 host bytes = 4.77 GB of emitted code, against ~298 rotations x 16 MB = 4.77 GB.
+           * Every byte the JIT emitted went into a buffer that was then discarded.
+           * gen=+N per window is therefore the cause and blocks/s the effect; reading them
+           * apart is what tells a later log whether a change made code SMALLER or made the
+           * buffer LAST LONGER. */
+#ifdef FEX_IOS_HOST
+          const uint64_t Gen = FEXCore::CPU::IosCodeBufferGeneration();
+#else
+          const uint64_t Gen = 0;
+#endif
+          static std::atomic<uint64_t> LastStatsGen {0};
+          const uint64_t GenDelta = Gen - LastStatsGen.exchange(Gen, std::memory_order_relaxed);
+          LogMan::Msg::EFmt("[fex-stats] rev=ml1100 window_ms={} blocks={} (+{}, {}/s) insts/blk={} "
+                            "host_b/inst={} cpp_dispatch=+{} ({}/s) hit_rate={}% "
+                            "l1_miss_l3hit=+{} ({}/s, {}% of dispatches) real_compile=+{} "
+                            "l1_entries={} ways={} gen={} (+{} rotations) "
+                            "ua_emu={} ua_patch={}",
+                            ElapsedMs, Blocks, BlockDelta, ElapsedMs ? (BlockDelta * 1000 / ElapsedMs) : 0, Blocks ? (Insts / Blocks) : 0,
+                            Insts ? (HostBytes / Insts) : 0, DispatchDelta, ElapsedMs ? (DispatchDelta * 1000 / ElapsedMs) : 0,
+                            (total > 0) ? (100 * (total - reals) / total) : 0,
+                            L3Only, ElapsedMs ? (L3Only * 1000 / ElapsedMs) : 0,
+                            DispatchDelta ? (100 * L3Only / DispatchDelta) : 0, RealDelta,
+                            L1Entries, static_cast<uint64_t>(LookupCache::L1_WAYS), Gen, GenDelta,
+                            MadeiraStats::UnalignedAtomicEmulated.load(std::memory_order_relaxed),
+                            MadeiraStats::UnalignedAtomicPatched.load(std::memory_order_relaxed));
+        }
+      }
 
       /* iOS-Madeira ml622: drain the rpmalloc remote-free CAS snapshot HERE —
        * outside rpmalloc, where formatting is safe. The allocator side only ever
@@ -2549,7 +3021,9 @@ void ContextImpl::MonoBackpatcherWrite(FEXCore::Core::CpuStateFrame* Frame, uint
      *
      * A miss is counted and falls through to the direct store, which faults and
      * is emulated as before: degraded, never wrong. */
-    const uint64_t RW = IosMonoResolveRW(Address, Size);
+    // The alias table is keyed by the address actually mapped in this process, i.e. the host
+    // address. Identical to `Address` for every identity-mapped configuration.
+    const uint64_t RW = IosMonoResolveRW(Dest, Size);
     if (RW) {
       Dest = RW;
     }

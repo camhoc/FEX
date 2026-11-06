@@ -36,6 +36,12 @@ EXPORTS
   ; the selector finds NO BAND -- exactly the failure that needs explaining.
   ios_va_log DATA
   ios_va_log_len DATA
+  ; 2026-09-23 (125hz): ExitFunctionEC's x64->EC translation counters, exported as DATA
+  ; so a native stats reporter can read `[ec-call] translated=N faulted=M inpool=P`
+  ; without calling into ARM64EC code. [0] = translated inline to the JIT-pool copy,
+  ; [1] = left in PE space, [2] = already a pool address. The copy that executes is the
+  ; pool copy, so a reader translates this export's PE VA through the JIT-pool table first.
+  IosAliasStats DATA
   ; ml797: the VA band, written by ntdll from arm64ec_process_init_dispatchers()
   ; BEFORE the selector runs. The selector cannot read an environment for itself
   ; -- it runs before the ARM64EC TEB and before ucrtbase's DllMain, where
