@@ -68,6 +68,9 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
    * aren't populated). Synthesize a minimal HostFeatures manually with
    * baseline ARMv8.2 features that Apple Silicon supports. */
   FEXCore::HostFeatures HostFeatures = {};
+  // 64-byte data cache lines (4 << 4), as the pin's DCacheLineSize = 64. Left at 0, FEX takes the
+  // line as 4 bytes and emits CLFLUSH/CLWB as 16 cache maintenance ops.
+  HostFeatures.DCacheLineLog2 = 4;
   HostFeatures.SupportsCacheMaintenanceOps = !IsWine;
   HostFeatures.SupportsAES = true;
   HostFeatures.SupportsCRC = true;
