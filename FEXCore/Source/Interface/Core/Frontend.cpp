@@ -70,7 +70,10 @@ static uint32_t MapVEXToReg(uint8_t vvvv, bool HasXMM) {
 Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   : Thread {Thread}
   , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
-  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DefaultDecodedBufferSize} {
+  /* ml900: size the per-thread decoded-instruction arena from the instruction ceiling the decode
+   * loop actually enforces, not from the compile-time maximum. See Frontend.h. */
+  , DecodedBufferSize {std::clamp<size_t>(static_cast<size_t>(CTX->Config.MaxInstPerBlock()), MinDecodedBufferSize, DefaultDecodedBufferSize)}
+  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DecodedBufferSize} {
 
   FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
   if (ReducedPrecision) {
@@ -157,6 +160,9 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     ReadByte();
   }
 #else
+  if (InstructionSize + Size <= MAX_INST_SIZE) {
+    std::memcpy(&Instruction[InstructionSize], &Res, Size);
+  }
   SkipBytes(Size);
 #endif
 
@@ -665,6 +671,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
   LOGMAN_THROW_A_FMT(Bytes == 0, "Inst at 0x{:x}: 0x{:04x} '{}' Had an instruction of size {} with {} remaining", DecodeInst->PC,
                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
   DecodeInst->InstSize = InstructionSize;
+  std::memcpy(DecodeInst->InstBytes, Instruction.data(), InstructionSize);
   return DecodedBlockStatus::SUCCESS;
 }
 
@@ -1202,6 +1209,34 @@ void Decoder::BranchTargetInMultiblockRange() {
   }
 }
 
+bool Decoder::IsBranchToSelf() const {
+  // A relative branch to itself spins until another thread rewrites it. HotSpot parks the
+  // callers of a compiled method it is retiring on `jmp $` (EB FE) while it writes the final
+  // jump. Multiblock compiles the spin as a loop inside the block, and nothing in that loop
+  // rereads the guest code, so the spinning thread never sees the new jump. Recompiling it
+  // through the dispatcher instead re-protects the page and starves the writer, whose store
+  // has to be retried. Full SMC detection checks the instruction's bytes on every iteration
+  // without touching protections, and leaves the loop once the write lands.
+  if (!ExecutableRangeWritable) {
+    // Only code that can be written can be waited on
+    return false;
+  }
+
+  switch (DecodeInst->OP) {
+  case 0x70 ... 0x7F:
+  case 0x80 ... 0x8F:
+  case 0xE9:
+  case 0xEB: break;
+  default: return false;
+  }
+
+  uint64_t TargetRIP = DecodeInst->PC + DecodeInst->InstSize + DecodeInst->Src[0].Literal();
+  if (GetGPROpSize() == IR::OpSize::i32Bit) {
+    TargetRIP &= 0xFFFFFFFFU;
+  }
+  return TargetRIP == DecodeInst->PC;
+}
+
 bool Decoder::IsBranchMonoTailcall(uint64_t NumInstructions) const {
   // While the mono call backpatching block can easily be detected due it being the only one to contain SMC-faulting
   // atomics, that can't be said for the tailcall jump backpatcher which has changed several times across versions and
@@ -1313,12 +1348,16 @@ void Decoder::AddBranchTarget(uint64_t Target) {
 
       if (SplitAddr == Target) {
         // Split at the boundary
+        // The tail keeps the block's full SMC detection: a branch to itself (`jmp $`) is the
+        // block's last instruction and its own target, so it always lands in the tail, and the
+        // spin would otherwise never reread the code it waits on.
         DecodedBlocks SplitBlock {
           .Entry = SplitAddr,
           .Size = BlockIt->Size - SplitOffset,
           .NumInstructions = BlockIt->NumInstructions - SplitIdx,
           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
           .BlockStatus = BlockIt->BlockStatus,
+          .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
         };
 
         if (BlockIt->DataMasks.size()) {
@@ -1744,7 +1783,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       // Check if we need to end the entire multiblock
-      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
+      // ml900: bound by the buffer that was actually allocated, not by the compile-time ceiling.
+      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DecodedBufferSize || TotalInstructions >= MaxInst;
       if (FinalInstruction) {
         break;
       }
@@ -1755,7 +1795,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           // If the branch target is within our multiblock range then we can keep going on
           // We don't want to short circuit this since we want to calculate our ranges still
           // NOTE: This will invalidate BlockIt, this is fine as we immediately break from the loop and EraseBlock cannot be true
-          if (CTX->AreMonoHacksActive() && IsBranchMonoTailcall(BlockIt->NumInstructions)) {
+          if ((CTX->AreMonoHacksActive() && IsBranchMonoTailcall(BlockIt->NumInstructions)) || IsBranchToSelf()) {
             BlockIt->ForceFullSMCDetection = true;
           }
           BranchTargetInMultiblockRange();

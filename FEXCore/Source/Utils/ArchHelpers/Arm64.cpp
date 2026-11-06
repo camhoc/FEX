@@ -15,6 +15,17 @@
 #include <cstdint>
 #include <cstdlib>
 
+#if defined(FEX_IOS_HOST) && !defined(__APPLE__)
+extern "C" long NtFlushInstructionCache(void* Handle, const void* Addr, unsigned long long Size);
+#endif
+
+// MADEIRA 2026-09-19: [unaligned-atomic] totals, defined in Interface/Core/Core.cpp
+// alongside the other [fex-stats] accumulators (this file is arm64-host only).
+namespace FEXCore::Context::MadeiraStats {
+extern std::atomic<uint64_t> UnalignedAtomicEmulated;
+extern std::atomic<uint64_t> UnalignedAtomicPatched;
+} // namespace FEXCore::Context::MadeiraStats
+
 namespace FEXCore::ArchHelpers::Arm64 {
 constexpr uint32_t CASPAL_MASK = 0xBF'E0'FC'00;
 constexpr uint32_t CASPAL_INST = 0x08'60'FC'00;
@@ -121,8 +132,14 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
   return (Instr >> RM_OFFSET) & REGISTER_MASK;
 }
 
+/* Backpatches can race another thread executing the same code block. On iOS,
+ * use the same kernel-coordinated RX-view flush as JIT.cpp after RW stores. */
 static void ClearICache(void* Begin, std::size_t Length) {
+#if defined(FEX_IOS_HOST) && !defined(__APPLE__)
+  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), Begin, Length);
+#else
   __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+#endif
 }
 
 static __uint128_t LoadAcquire128(uint64_t Addr) {
@@ -2146,9 +2163,96 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
   return NumInstructionsToSkip * 4;
 }
 
+/* MADEIRA 2026-09-19 [unaligned-atomic] census.
+ *
+ * Every unaligned atomic that reaches this file is either EMULATED in place
+ * (the handler performs the access itself and reports how far to advance) or
+ * BACK-PATCHED (the atomic is rewritten to a plain access plus a barrier and
+ * re-executed). Which one happened is fully determined by the return value —
+ * a byte count to skip means emulation, an instruction-relative 0 or -4 means
+ * the site was rewritten and must run again — so one wrapper covers all nine
+ * class branches without touching any of them.
+ *
+ * Why this is worth logging at all: FEX deliberately does NOT back-patch the
+ * LSE atomic-memory class (SWP/LDADD/LDCLR/LDEOR/LDSET), because no single
+ * ARM64 instruction has the semantics to replace one. Those sites therefore
+ * fault on EVERY execution, and a guest spin-acquire re-faults once per loop
+ * iteration. That is correct but slow, and it is the shape that has to be
+ * recognisable in a log before anyone concludes a lock is deadlocked. Sites
+ * are deduplicated by host PC and capped at 32 lines; the running totals go
+ * out on the periodic [fex-stats] line, which is never capped. */
+namespace Madeira {
+// Storage lives in Core.cpp next to the other [fex-stats] accumulators, because
+// this translation unit is only compiled for arm64 hosts and the stats line is
+// not.
+using FEXCore::Context::MadeiraStats::UnalignedAtomicEmulated;
+using FEXCore::Context::MadeiraStats::UnalignedAtomicPatched;
+
+static bool ClaimUnalignedSite(uint64_t PC) {
+  constexpr uint32_t MaxSites = 32;
+  static std::atomic<uint64_t> Sites[MaxSites] {};
+
+  for (uint32_t i = 0; i < MaxSites;) {
+    uint64_t Seen = Sites[i].load(std::memory_order_acquire);
+    if (Seen == PC) {
+      // Already reported once.
+      return false;
+    }
+    if (Seen == 0) {
+      uint64_t Expected = 0;
+      if (Sites[i].compare_exchange_strong(Expected, PC, std::memory_order_acq_rel)) {
+        return true;
+      }
+      // Another thread took this slot while we looked at it; re-read the same
+      // slot rather than skipping it, so a site can never be reported twice.
+      continue;
+    }
+    ++i;
+  }
+  // Table full: the 32-line cap is reached, counters keep going.
+  return false;
+}
+} // namespace Madeira
+
+[[nodiscard]]
+static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
+                                                       uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT);
+
 [[nodiscard]]
 std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
+  // Read the faulting encoding BEFORE the handler runs: a back-patch rewrites
+  // it in place, and the log has to name the instruction that actually faulted.
+  const uint32_t Instr = reinterpret_cast<const uint32_t*>(ProgramCounter)[0];
+  const auto Result = HandleUnalignedAccessImpl(Thread, HandleType, ProgramCounter, GPRs, IsJIT);
+  if (!Result.has_value()) {
+    return Result;
+  }
+
+  // 0 / -4 mean "the site was rewritten, run it again"; anything else is a
+  // byte count past an access this handler performed itself.
+  const bool Patched = (*Result == 0 || *Result == -4);
+  if (Patched) {
+    Madeira::UnalignedAtomicPatched.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    Madeira::UnalignedAtomicEmulated.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  if (Madeira::ClaimUnalignedSite(ProgramCounter)) {
+    const uint32_t AddrReg = (Instr >> 5) & 0x1F;
+    LogMan::Msg::EFmt("[unaligned-atomic] pc=0x{:x} insn=0x{:08x} addr=0x{:x} handled by {} "
+                      "(jit={} emulated={} patched={}) rev=2026-09-19",
+                      ProgramCounter, Instr, AddrReg == 31 ? 0 : GPRs[AddrReg], Patched ? "patch" : "emulation", IsJIT ? 1 : 0,
+                      Madeira::UnalignedAtomicEmulated.load(std::memory_order_relaxed),
+                      Madeira::UnalignedAtomicPatched.load(std::memory_order_relaxed));
+  }
+
+  return Result;
+}
+
+[[nodiscard]]
+static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
+                                                        uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
 #ifdef ARCHITECTURE_arm64
   constexpr bool is_arm64 = true;
 #else
@@ -2322,20 +2426,16 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
   // iOS-Madeira ml472 (#80): the lock word carries no owner and lives in the
-  // code buffer; the holder's backpatch stores fault through the Mach RX-alias
-  // emulator, so a holder that dies or is unwound there orphans the lock and
-  // every later unaligned-atomic thread WFE-spun here forever (ml470/ml471
-  // post-BrowserReady livelocks). Bounded acquire that stamps the holder's
-  // thread identity into the word (waiters only ever test zero/nonzero); on
-  // timeout, emulate this one access with the same helpers the !IsJIT path
-  // uses and leave the code unpatched.
-#if defined(FEX_IOS_HOST) && !defined(ARCHITECTURE_arm64ec)
-  /* The backpatch lock lives in the code buffer, which is execute-only on iOS: JITCodeTail is
-   * emitted after each block, so &SpinLockFutex is in the dual-mapped pool's RX view. The
-   * LDAXR/STLXR acquire below would take a permission fault on the store, inside this handler.
-   * Take the WHOLE lock through the writable alias (both views map the same physical page, so the
-   * exclusive pair is a genuine atomic, and every participant uses this one address). Scoped to
-   * the WOW64 module; the ARM64EC module is unchanged. */
+  // code buffer. A faulting backpatch store could previously orphan the lock
+  // and leave later unaligned-atomic threads WFE-spinning forever (ml470/ml471
+  // post-BrowserReady livelocks). Retain a bounded acquire with a holder stamp
+  // (waiters only test zero/nonzero); on timeout, emulate this one access with
+  // the same helpers the !IsJIT path uses and leave the code unpatched.
+#ifdef FEX_IOS_HOST
+  /* Both iOS FEX modules put JITCodeTail in the pool's RX view and initialize
+   * WriteOffset before JIT startup. Acquire, wait on, and release this lock
+   * through the same RW alias so hardware atomics keep their exclusive-store
+   * semantics without faulting inside the exception handler. */
   uint32_t* BPFutex = FEXCore::DualMap::WriteAddr(&InlineTail->SpinLockFutex);
 #else
   uint32_t* BPFutex = &InlineTail->SpinLockFutex;
@@ -2390,8 +2490,38 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     LogMan::Msg::EFmt("Unhandled JIT SIGBUS under bp-lock timeout: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
     return std::nullopt;
   }
+#ifdef FEX_IOS_HOST
+  /* Construct before the lock guard so this trace runs only after a successful
+   * acquire and after the guard has released the lock on every return path.
+   * If the logger allocates, it cannot leave the backpatch lock held. */
+  struct BPLockAliasTrace {
+    uintptr_t RX;
+    uintptr_t RW;
+    ~BPLockAliasTrace() {
+      static std::atomic<uint32_t> Logs {};
+      if (Logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        LogMan::Msg::EFmt("[bp-lock-alias] rx={:#x} rw={:#x} offset={:#x}", RX, RW, FEXCore::DualMap::WriteOffset);
+      }
+    }
+  } AliasTrace {reinterpret_cast<uintptr_t>(&InlineTail->SpinLockFutex), reinterpret_cast<uintptr_t>(BPFutex)};
+#endif
   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(BPFutex, FEXCore::Utils::SpinWaitLock::adopt_lock);
+#ifdef FEX_IOS_HOST
+  /* The PC remains the executable address for decoding, retry, and cache
+   * invalidation. Only the patch stores use the pool's writable view. */
+  uint32_t* PCWrite = FEXCore::DualMap::WriteAddr(PC);
+#else
+  uint32_t* PCWrite = PC;
+#endif
 
+  // MADEIRA: every backpatch below re-encodes the faulting instruction keeping the SAME AddrReg and
+  // the SAME immediate, and every address this file handles is read straight out of GPRs[AddrReg].
+  // That is correct under the 32-bit guest window only because the JIT materialises the complete
+  // host address into a single base register before every atomic (see Arm64JITCore::GetGuestMemReg;
+  // the address register already holds GuestBase + EA at fault time, so nothing here may add the
+  // base again). If an atomic path is ever given a `[Xbase, Xoffset]` register-offset form - e.g.
+  // by folding the window base into the addressing mode instead of an explicit add - these
+  // rewrites would silently emit an instruction with a different effective address.
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
     uint32_t LDR = LDR_INST;
@@ -2400,9 +2530,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     LDR |= DataReg;
     if (HandleType != UnalignedHandlerType::NonAtomic) {
       // Ordering matters with cross-thread visibility!
-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+      std::atomic_ref<uint32_t>(PCWrite[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(LDR, std::memory_order_release);
+    std::atomic_ref<uint32_t>(PCWrite[0]).store(LDR, std::memory_order_release);
     ClearICache(&PC[0], 8);
     // With the instruction modified, now execute again.
     return 0;
@@ -2412,9 +2542,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     STR |= AddrReg << 5;
     STR |= DataReg;
     if (HandleType != UnalignedHandlerType::NonAtomic) {
-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+      std::atomic_ref<uint32_t>(PCWrite[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(STR, std::memory_order_release);
+    std::atomic_ref<uint32_t>(PCWrite[0]).store(STR, std::memory_order_release);
     ClearICache(&PC[-1], 8);
     // Back up one instruction and have another go
     return -4;
@@ -2427,9 +2557,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     LDUR |= Instr & (0b1'1111'1111 << 12);
     if (HandleType != UnalignedHandlerType::NonAtomic) {
       // Ordering matters with cross-thread visibility!
-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+      std::atomic_ref<uint32_t>(PCWrite[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(LDUR, std::memory_order_release);
+    std::atomic_ref<uint32_t>(PCWrite[0]).store(LDUR, std::memory_order_release);
     ClearICache(&PC[0], 8);
     // With the instruction modified, now execute again.
     return 0;
@@ -2440,9 +2570,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     STUR |= DataReg;
     STUR |= Instr & (0b1'1111'1111 << 12);
     if (HandleType != UnalignedHandlerType::NonAtomic) {
-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+      std::atomic_ref<uint32_t>(PCWrite[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(STUR, std::memory_order_release);
+    std::atomic_ref<uint32_t>(PCWrite[0]).store(STUR, std::memory_order_release);
 
     ClearICache(&PC[-1], 8);
     // Back up one instruction and have another go

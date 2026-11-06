@@ -436,6 +436,9 @@ inline Ref X87StackOptimization::GetOffsetTopAddressWithCache_Slow(uint8_t Offse
   }
 
   Ref OffsetRef = GetOffsetTopWithCache_Slow(Offset);
+  // MADEIRA: this is a HOST pointer (`STATE + index * 16`). Only the host-addressed memory ops
+  // (_LoadMemHostFPR / _StoreMemHostFPR) may dereference it; a plain _LoadMem/_StoreMem would have
+  // the 32-bit guest window base applied to it.
   TopOffsetAddressCache[Offset] = IREmit->_FormContextAddress(OpSize::i64Bit, OffsetRef, 16);
 
   return TopOffsetAddressCache[Offset];

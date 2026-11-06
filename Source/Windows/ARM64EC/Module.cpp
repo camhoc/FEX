@@ -94,6 +94,29 @@ extern "C" uint64_t IosFfsBypassLog[4];
 /* Defined in FEXCore Arm64Emitter.cpp; read when the dispatcher and blocks are emitted. */
 extern "C" uint32_t IosEcReturnWithRet;
 
+/* 2026-09-23: defined in Module.S inside `#ifdef FEX_IOS_HOST`. Referencing it
+ * from this TU (which only compiles when the define is set) makes a build whose
+ * assembler never saw the define fail at LINK time. See the tripwire comment in
+ * Module.S and the CMakeLists note next to target_compile_definitions. */
+extern "C" const uint64_t IosEcAsmIosBuilt;
+
+/* ExitFunctionEC's inline alias translation keeps score: [0] translated to the
+ * JIT-pool copy, [1] left in PE space (each of those IS a Mach exec fault),
+ * [2] ml990: already a pool address, nothing to translate. See IosJitAlias.cpp
+ * for why [1] and [2] had to be separated. */
+extern "C" uint64_t IosAliasStats[4];
+
+/* Bisect switch for ExitToX64's fast-forward-sequence bypass; see IosJitAlias.cpp.
+ * Namespace scope, because a linkage-specification is ill-formed at block scope —
+ * clang then resolved the name against the nearest visible array and reported the
+ * mistake as a pointer-to-bool warning three errors later. */
+extern "C" volatile int IosFfsBypassEnable;
+
+/* ml990: MADEIRA_EC_POOL_FASTOUT=0 disables the in-pool fast-out in
+ * ExitFunctionEC by keeping IosAliasJitSpan zero. Same namespace-scope reason
+ * as IosFfsBypassEnable above. */
+extern "C" volatile int IosEcPoolFastOut;
+
 /* Raw TSD byte offset (from TPIDRRO_EL0 & ~7) of the slot holding the TEB.
  * Discovered and published by wine's ntdll-unix; imported in ProcessInit.
  * Defined in FEXCore Arm64Emitter.cpp, where the JIT emitters also read it. */
@@ -105,7 +128,7 @@ extern "C" uint32_t IosCallRetStackElided;
 static uint32_t IosTebTsdImportFound = 0;
 uint64_t IosFfsBypassLog[4] {};
 /* ml1131: transition probe, written by Module.S and read by wine's ntdll-unix
- * sampler through this DATA export (libarm64ecfex.def). Layout in bytes:
+ * sampler through this DATA export (libarm64ecfex_ios.def). Layout in bytes:
  *   0     magic 'MADXPFEX' (set in ProcessInit)
  *   64    x64->EC calls, 16 shards x 64 bytes (shard = bits 16..19 of sp), LSE add
  *   1088  FPCR writes actually performed in ExitFunctionEC, 16 shards
@@ -212,6 +235,13 @@ fextl::unique_ptr<FEX::DummyHandlers::DummySignalDelegator> SignalDelegator;
 fextl::unique_ptr<Exception::ECSyscallHandler> SyscallHandler;
 fextl::unique_ptr<FEX::Windows::StatAlloc> StatAllocHandler;
 std::optional<FEX::Windows::InvalidationTracker> InvalidationTracker;
+/* iOS-Madeira: set by ProcessTerm when the process starts exiting
+ * (NtTerminateProcess(0)). The DLLs detached after this module still free
+ * and protect memory, and by then this module's own detach may have torn
+ * down CTX: a free notified at Rocket League's quit called through CTX's
+ * zeroed vtable. Code invalidation is pointless once the process is exiting,
+ * so the notifications below stop touching the tracker. */
+std::atomic<bool> ProcessTerminating {false};
 std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
@@ -742,6 +772,7 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& GuestContext) {
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 
+#ifdef FEX_IOS_HOST
   // ml341: same gap as #52 but on the exception path — the reconstructed rip can be a
   // module POOL-COPY alias (block metadata predating the CompileBlock redirect, or a
   // branch target captured mid-lookup). Handing a pool-band rip to KiUserExceptionDispatcher
@@ -757,6 +788,7 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
       GuestContext.Pc = PeRip;
     }
   }
+#endif
 
   // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
   // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
@@ -964,6 +996,17 @@ public:
     return Result;
   }
 
+  bool IsHotSMCCodePage(uint64_t Address) override {
+#ifdef FEX_IOS_HOST
+    // Code compiled from a pool-copy alias: the tracker knows the page by its PE address.
+    const uint64_t OrigAddr = IosJitReverseTranslate(Address);
+    if (OrigAddr != Address && InvalidationTracker->IsHotSMCPage(OrigAddr)) {
+      return true;
+    }
+#endif
+    return InvalidationTracker->IsHotSMCPage(Address);
+  }
+
   void PreCompile() override {
     ProcessPendingCrossProcessEmulatorWork();
   }
@@ -1166,8 +1209,30 @@ NTSTATUS ProcessInit() {
  * __DATE__/__TIME__ below is compiler-generated and therefore the
  * authoritative identity; if the two disagree, the tag is wrong, not the
  * build. */
-#define MADEIRA_REV "ml908"
+#define MADEIRA_REV "ml908-nick-2611"
   LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " compiled " __DATE__ " " __TIME__);
+#ifdef FEX_IOS_HOST
+  /* The load is what keeps the tripwire reference alive through -O2; the value
+   * itself is only interesting as proof on the device that the assembler and
+   * the compiler agreed about FEX_IOS_HOST for this binary. */
+  {
+    const char* Bypass = getenv("MADEIRA_EC_FFS_BYPASS");
+    if (Bypass && Bypass[0] == '0') {
+      IosFfsBypassEnable = 0;
+    }
+    /* ml990: the in-pool fast-out in ExitFunctionEC. Read here so it is set
+     * before the first BTCpu64IosAddAliasMapping can publish a span; with it
+     * off the span stays 0 and Module.S takes the pre-ml990 path. */
+    const char* PoolOut = getenv("MADEIRA_EC_POOL_FASTOUT");
+    if (PoolOut && PoolOut[0] == '0') {
+      IosEcPoolFastOut = 0;
+    }
+    LogMan::Msg::EFmt("[build-id] Module.S iOS paths present (stamp {}) -- alias xlate and sweep "
+                      "gate are compiled in; ExitToX64 FFS bypass {}; EC in-pool fast-out {}",
+                      IosEcAsmIosBuilt, IosFfsBypassEnable ? "ENABLED" : "disabled by MADEIRA_EC_FFS_BYPASS=0",
+                      IosEcPoolFastOut ? "ENABLED" : "disabled by MADEIRA_EC_POOL_FASTOUT=0");
+  }
+#endif
 #ifdef FEX_IOS_HOST
   /* ml751: flush the VA band selector's beacons.
    *
@@ -1337,6 +1402,16 @@ NTSTATUS ProcessInit() {
   }
 #endif
   InvalidationTracker.emplace(*CTX, Threads);
+  {
+    // MADEIRA: hot SMC pages (InvalidationTracker::EnableHotSMCPages). MADEIRA_SMC_HOT_PAGE: unset = 64 write
+    // faults within a second, 0 = off (every write to a code page invalidates it), N = threshold.
+    uint32_t HotThreshold = 64;
+    if (const char* Hot = getenv("MADEIRA_SMC_HOT_PAGE"); Hot && *Hot) {
+      HotThreshold = static_cast<uint32_t>(strtoul(Hot, nullptr, 0));
+    }
+    InvalidationTracker->EnableHotSMCPages(HotThreshold);
+    LogMan::Msg::EFmt("[smc-hot] hot SMC pages {} (threshold {} write faults per second)", HotThreshold ? "on" : "off", HotThreshold);
+  }
   ImageTracker.emplace(*CTX, false);
 
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
@@ -1349,6 +1424,34 @@ NTSTATUS ProcessInit() {
     HandleImageMap(PendingImageMaps[i]);
   }
   PendingImageMapCount = 0;
+
+#ifdef FEX_IOS_HOST
+  /* ml2260 (device log 120): the images the loader mapped for this module before the notification
+   * hook existed (kernel32, kernelbase, ucrtbase) were never queued, so their x64 export thunks
+   * (.hexpthk) stayed out of the executable intervals. A 64-bit x64 installer's first kernel32 call
+   * landed on one: "NoExec instruction in entry block", GuestSignal_SIGSEGV, c0000005. Record the
+   * code sections of every image already on the loader list (not this module). Intervals only, as
+   * NotifyImageMap does; a repeat insert is harmless. MADEIRA_FEX_PRELOADED_IMAGES=0 skips it. */
+  if (const char* PreOpt = getenv("MADEIRA_FEX_PRELOADED_IMAGES"); !(PreOpt && strcmp(PreOpt, "0") == 0)) {
+    const auto* Ldr = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->LdrData;
+    uint32_t Added = 0;
+    if (Ldr) {
+      const LIST_ENTRY* Head = &Ldr->InMemoryOrderModuleList;
+      for (const LIST_ENTRY* Link = Head->Flink; Link && Link != Head && Added < 512; Link = Link->Flink) {
+        const auto* Entry = CONTAINING_RECORD(Link, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+        const uint64_t Base = reinterpret_cast<uint64_t>(Entry->DllBase);
+        if (!Base || Base == reinterpret_cast<uint64_t>(MainModule) || Base == NtDllBase ||
+            Base == reinterpret_cast<uint64_t>(&__ImageBase)) {
+          continue;
+        }
+        fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(FEX::Windows::GetSectionFilePath(Base))};
+        InvalidationTracker->HandleImageMap(ModuleName, Base);
+        Added++;
+      }
+    }
+    LogMan::Msg::EFmt("[img-map] ml2260 {} image(s) already loaded before FEX recorded", Added);
+  }
+#endif
 
   CPUFeatures.emplace(*CTX);
 
@@ -1392,7 +1495,11 @@ NTSTATUS ProcessInit() {
   return STATUS_SUCCESS;
 }
 
-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+  if (!After) {
+    ProcessTerminating.store(true, std::memory_order_relaxed);
+  }
+}
 
 class ScopedCallbackDisable {
 private:
@@ -1463,7 +1570,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     std::scoped_lock Lock(ThreadCreationMutex);
     static std::atomic<uint64_t> IosSmcHandled {0};
     bool IosSmcSay = true;
-    if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+    bool SmcHotPage = false;
+    if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress, &SmcHotPage)) {
       {
         const uint64_t N = IosSmcHandled.fetch_add(1, std::memory_order_relaxed) + 1;
         IosSmcSay = N <= 40 || (N % 1000) == 0;
@@ -1471,12 +1579,20 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
         if (IosSmcSay && N > 40) LogMan::Msg::DFmt("[smc] ml1055 {} self-modifying writes handled so far (lines sampled 1 in 1000)", N);
       }
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+      // MADEIRA: a hot page was not invalidated, and the blocks compiled from it check their own code, so
+      // its writes never need the inline single step.
+      if (!SmcHotPage && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
-        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
-                          Thread->CurrentFrame->State.rip, FaultAddress);
+        // MADEIRA: one line per fault flooded the log (a data write next to its code faults thousands of
+        // times a second); keep the first 16, then 1 in 4096.
+        static std::atomic<uint64_t> InlineSmcCount {0};
+        const uint64_t InlineN = InlineSmcCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (InlineN <= 16 || (InlineN % 4096) == 0) {
+          LogMan::Msg::DFmt("Handled inline self-modifying code #{}: pc: {:X} rip: {:X} fault: {:X}", InlineN, NativeContext->Pc,
+                            Thread->CurrentFrame->State.rip, FaultAddress);
+        }
         NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
         NativeContext->Sp = CPUArea.EmulatorStackBase();
         NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
@@ -1702,7 +1818,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
  * required for its correctness. Drop the BEFORE/AFTER mutex entirely
  * and just call into the tracker directly on AFTER. */
 void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1715,7 +1831,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
 }
 
 void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1727,7 +1843,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
 }
 
 void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1770,7 +1886,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
  * Idempotent: re-registering the same intervals is harmless, and the syscall path still
  * fires for the same module whenever its gate does let it through. */
 extern "C" void NotifyImageMap(void* Address) {
-  if (!InvalidationTracker || !Address) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !Address) {
     return;
   }
 
@@ -1804,7 +1920,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
    * (+0x1900733, +0x3b508f0), which is why CEF never finished initialising.
    *
    * Keep the tracker null-checks; only the thread-state requirement is wrong. */
-  if (!InvalidationTracker || !ImageTracker) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !ImageTracker) {
     /* ml190: do not drop it — replay once ProcessInit has built the trackers. */
     QueuePendingImageMap(reinterpret_cast<uint64_t>(Address));
     return STATUS_SUCCESS;
@@ -1853,7 +1969,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
 }
 
 void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1869,7 +1985,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
 }
 
 void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1878,7 +1994,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
 }
 
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1887,7 +2003,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
 }
 
 void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
     return;
   }
 
@@ -1941,7 +2057,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
     return;
   }
 
-  if (!InvalidationTracker || !ThreadState) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !ThreadState) {
     return;
   }
 
@@ -2141,6 +2257,10 @@ NTSTATUS ThreadInit() {
 #ifdef FEX_IOS_HOST
   IosTiLog("[FEX-iOS] TI:createthread\n");
 #endif
+  if (Thread->CurrentFrame->IosBlockRing) {
+    /* ml1205: TEB+0x1710 (ActivityId, unused by Wine) names this thread's block ring for ntdll's reporters. */
+    *reinterpret_cast<uint64_t**>(reinterpret_cast<uintptr_t>(IOSLoadTEB()) + 0x1710) = Thread->CurrentFrame->IosBlockRing;
+  }
 
   // Default segment setup.
   auto Frame = Thread->CurrentFrame;
@@ -2205,10 +2325,15 @@ NTSTATUS ThreadInit() {
      * a band that just proved it has nothing left to give. The caller releases
      * the loader lock and terminates only this thread, so the process survives
      * to report the failure instead of wedging. */
+#ifdef FEX_IOS_HOST
     LogMan::Msg::EFmt("[FEX-iOS] ThreadInit: call-ret stack unavailable (band [{:#x},{:#x}]) "
                       "-- unwinding thread {:#x} and returning STATUS_NO_MEMORY",
                       (unsigned long long)ios_fex_band_base, (unsigned long long)ios_fex_band_end,
                       (unsigned long long)GetCurrentThreadId());
+#else
+    LogMan::Msg::EFmt("ThreadInit: call-ret stack unavailable -- unwinding thread {:#x} and returning STATUS_NO_MEMORY",
+                      (unsigned long long)GetCurrentThreadId());
+#endif
 
     Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = nullptr;
     Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = nullptr;

@@ -945,8 +945,12 @@ DEF_OP(LoadMemTSO) {
       case IR::OpSize::i64Bit: ldapur(Dst.X(), MemReg, Offset); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      // Half-barrier once back-patched. MADEIRA (125hz, ml920): only reserve the slot when the
+      // unaligned handler will patch it (ContextImpl::IsHalfBarrierTSOEnabled). Unchanged at the
+      // default; 4 bytes off every 16/32/64-bit TSO GPR access when the option is turned off.
+      if (CTX->IsHalfBarrierTSOEnabled()) {
+        nop();
+      }
     }
   } else if (CTX->HostFeatures.SupportsRCPC && Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
@@ -960,8 +964,12 @@ DEF_OP(LoadMemTSO) {
       case IR::OpSize::i64Bit: ldapr(Dst.X(), MemReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      // Half-barrier once back-patched. MADEIRA (125hz, ml920): only reserve the slot when the
+      // unaligned handler will patch it (ContextImpl::IsHalfBarrierTSOEnabled). Unchanged at the
+      // default; 4 bytes off every 16/32/64-bit TSO GPR access when the option is turned off.
+      if (CTX->IsHalfBarrierTSOEnabled()) {
+        nop();
+      }
     }
   } else if (Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
@@ -975,8 +983,12 @@ DEF_OP(LoadMemTSO) {
       case IR::OpSize::i64Bit: ldar(Dst.X(), MemReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
-      // Half-barrier once back-patched.
-      nop();
+      // Half-barrier once back-patched. MADEIRA (125hz, ml920): only reserve the slot when the
+      // unaligned handler will patch it (ContextImpl::IsHalfBarrierTSOEnabled). Unchanged at the
+      // default; 4 bytes off every 16/32/64-bit TSO GPR access when the option is turned off.
+      if (CTX->IsHalfBarrierTSOEnabled()) {
+        nop();
+      }
     }
   } else {
     const auto Dst = GetVReg(Node);
@@ -2109,8 +2121,12 @@ DEF_OP(StoreMemTSO) {
       // 8bit load is always aligned to natural alignment
       stlurb(Src, MemReg, Offset);
     } else {
-      // Half-barrier once back-patched.
-      nop();
+      // Half-barrier once back-patched. MADEIRA (125hz, ml920): only reserve the slot when the
+      // unaligned handler will patch it (ContextImpl::IsHalfBarrierTSOEnabled). Unchanged at the
+      // default; 4 bytes off every 16/32/64-bit TSO GPR access when the option is turned off.
+      if (CTX->IsHalfBarrierTSOEnabled()) {
+        nop();
+      }
       switch (OpSize) {
       case IR::OpSize::i16Bit: stlurh(Src, MemReg, Offset); break;
       case IR::OpSize::i32Bit: stlur(Src.W(), MemReg, Offset); break;
@@ -2125,8 +2141,12 @@ DEF_OP(StoreMemTSO) {
       // 8bit load is always aligned to natural alignment
       stlrb(Src, MemReg);
     } else {
-      // Half-barrier once back-patched.
-      nop();
+      // Half-barrier once back-patched. MADEIRA (125hz, ml920): only reserve the slot when the
+      // unaligned handler will patch it (ContextImpl::IsHalfBarrierTSOEnabled). Unchanged at the
+      // default; 4 bytes off every 16/32/64-bit TSO GPR access when the option is turned off.
+      if (CTX->IsHalfBarrierTSOEnabled()) {
+        nop();
+      }
       switch (OpSize) {
       case IR::OpSize::i16Bit: stlrh(Src, MemReg); break;
       case IR::OpSize::i32Bit: stlr(Src.W(), MemReg); break;
