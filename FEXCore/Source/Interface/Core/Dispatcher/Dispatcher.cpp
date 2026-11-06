@@ -990,8 +990,6 @@ void Dispatcher::EmitDispatcher() {
     AddDispRegion("ThreadPauseSpillSRA", ThreadPauseHandlerAddressSpillSRA);
     AddDispRegion("ThreadPause", ThreadPauseHandlerAddress);
     AddDispRegion("CallbackPtr", reinterpret_cast<uint64_t>(CallbackPtr));
-    AddDispRegion("LUDIV", LUDIVHandlerAddress);
-    AddDispRegion("LDIV", LDIVHandlerAddress);
     AddDispRegion("x87:F64Sin", F64SinHandlerAddress);
     AddDispRegion("x87:F64Cos", F64CosHandlerAddress);
     AddDispRegion("x87:F64Tan", F64TanHandlerAddress);
