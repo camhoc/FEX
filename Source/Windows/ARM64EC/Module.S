@@ -373,7 +373,7 @@ ExitFunctionECJit:
   sub x23, x9, x23
   ldr x4, [x16, #16]    // Entry.Size
   cmp x23, x4
-  b.lo ios_ec_xlate_hit
+  b.lo ios_ec_jit_xlate_hit
 ios_ec_jit_xlate_walk:
   adrp x17, IosAliasCount
   ldr w17, [x17, #:lo12:IosAliasCount]
@@ -390,6 +390,15 @@ ios_ec_jit_xlate_loop:
   cmp x23, x4
   b.hs ios_ec_jit_xlate_loop
   str x16, [x28, #IOS_FRAME_ALIAS_HINT]
+ios_ec_jit_xlate_hit:
+  // 2026-11-06: translate HERE. Before the FEX-2611 merge ios_ec_xlate_hit
+  // itself did `ldr x4, [x16, #8]; add x9, x4, x23`; the merge moved that into
+  // ExitFunctionEC's own paths, so ios_ec_xlate_hit only counts. Branching there
+  // with x9 still a PE VA sent every x64->EC call from JIT code to the PE VA,
+  // which iOS cannot execute: one Mach exec-fault redirect per call (~115K/s in
+  // Stardew Valley and Slay the Spire 2, no window after minutes).
+  ldr x4, [x16, #8]     // Entry.JitBase
+  add x9, x4, x23
   b ios_ec_xlate_hit
 #endif
 
