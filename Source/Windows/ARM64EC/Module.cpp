@@ -1379,7 +1379,7 @@ NTSTATUS ProcessInit() {
      * when FEX never sets FPCR.NEP or FPCR.AH. MADEIRA_FEX_EC_EXIT_LEAN=0 keeps ExitFunctionEC. */
     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
-    LogMan::Msg::IFmt("FEX: ec-exit-lean-v2 madeira-bcd enabled={} afp={} (jit exit translates)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+    LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-bcd enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
 #endif
   }
 

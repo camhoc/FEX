@@ -433,7 +433,7 @@ static bool IosWowSweepEnabled() {
     const char* E = getenv("MADEIRA_WOW_SYSCALL_SWEEP");
     V = (E && E[0] == '0') ? 0 : 1;
     Cached.store(V, std::memory_order_relaxed);
-    LogMan::Msg::EFmt("[wow-sweep] ml1430 syscall parking {} (MADEIRA_WOW_SYSCALL_SWEEP=0 disables)", V ? "on" : "off");
+    LogMan::Msg::EFmt("[wow-sweep] ml1430 syscall parking {} (MADEIRA_WOW_SYSCALL_SWEEP=0 disables), L1 all ways", V ? "on" : "off");
   }
   return V != 0;
 }
