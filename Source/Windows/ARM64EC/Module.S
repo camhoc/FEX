@@ -367,6 +367,16 @@ ExitFunctionECJit:
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #IOS_FRAME_SUSPEND_DOORBELL] // *ChpeV2CpuAreaInfo->SuspendDoorbell
   cbnz w17, ExitFunctionSuspendPoint
+  // ml990 in-pool fast-out, as in ExitFunctionSuspendResumePoint below: the RETURN half of a
+  // transition already targets the pool copy and has nothing to translate. Without this every
+  // JIT-side return walked the whole alias table and missed. A zero span (MADEIRA_EC_POOL_FASTOUT=0,
+  // or a registration overlapping the pool) always fails the compare.
+  adrp x16, IosAliasJitSpan
+  add x16, x16, #:lo12:IosAliasJitSpan
+  ldp x17, x4, [x16]    // x17 = lo, x4 = span
+  sub x23, x9, x17
+  cmp x23, x4
+  b.lo ios_ec_xlate_inpool
   ldr x16, [x28, #IOS_FRAME_ALIAS_HINT]
   cbz x16, ios_ec_jit_xlate_walk
   ldr x23, [x16]        // Entry.PeBase
