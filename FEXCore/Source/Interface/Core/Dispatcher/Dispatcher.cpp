@@ -211,14 +211,28 @@ void Dispatcher::EmitDispatcher() {
     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    // MADEIRA: L1Mask selects a set of LookupCache::L1_WAYS entries (ml920), so scale by the set
+    // size and probe every way, as the loop-top probe does.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, EC_CALL_CHECKER_PC_REG, ARMEmitter::ShiftType::LSL,
-         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+         FEXCore::ilog2(LookupCache::L1_SET_BYTES));
     add(TMP1, TMP1, TMP2);
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
-    sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
-    ret(TMP4);
+    for (size_t Way = 0; Way < LookupCache::L1_WAYS; ++Way) {
+      ARMEmitter::ForwardLabel NextWay;
+      const bool LastWay = (Way + 1) == LookupCache::L1_WAYS;
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, Way * sizeof(LookupCache::LookupCacheEntry));
+      sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
+      if (LastWay) {
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
+      } else {
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NextWay);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NextWay);
+      }
+      ret(TMP4);
+      if (!LastWay) {
+        (void)Bind(&NextWay);
+      }
+    }
   } else {
     (void)b(&LoopTop);
   }
@@ -847,16 +861,27 @@ void Dispatcher::EmitDispatcher() {
       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
       ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
-      // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
-      // L1Mask is pre-shifted.
-      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-      add(TMP1, TMP1, TMP2);
+      // Calculate (tmp1 + ((ripreg & L1_SET_MASK) << ilog2(set size))) for the address
+      // L1Mask is pre-shifted. MADEIRA: one set of LookupCache::L1_WAYS entries (ml920); TMP4 keeps
+      // the set pointer across the ways.
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(LookupCache::L1_SET_BYTES));
+      add(TMP4, TMP1, TMP2);
 
-      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-
-      sub(TMP1, TMP1, TMP3);
-      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
-      br(TMP2);
+      for (size_t Way = 0; Way < LookupCache::L1_WAYS; ++Way) {
+        ARMEmitter::ForwardLabel NextWay;
+        const bool LastWay = (Way + 1) == LookupCache::L1_WAYS;
+        ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP4, Way * sizeof(LookupCache::LookupCacheEntry));
+        sub(TMP1, TMP1, TMP3);
+        if (LastWay) {
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+        } else {
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NextWay);
+        }
+        br(TMP2);
+        if (!LastWay) {
+          (void)Bind(&NextWay);
+        }
+      }
     }
   }
 
