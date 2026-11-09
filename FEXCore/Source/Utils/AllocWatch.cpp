@@ -55,8 +55,10 @@ namespace {
   uint64_t CurrentThreadId() {
     // Cheap, allocation-free thread identity: the address of a TLS byte. Only used
     // to tell "same thread" from "different thread", never to name a thread.
-#if defined(FEX_IOS_HOST) && defined(_WIN32) && !defined(ARCHITECTURE_arm64ec)
-    // The WOW64 module must not use implicit TLS: Wine enters it from init_wow64() on a path that
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+    // The ARM64EC module must not use implicit TLS either: a thread started by a client SDK can reach it
+    // with TEB->ThreadLocalStoragePointer NULL (StarCraft: fault at 0x8 in Clear(), [x18+0x58]).
+    // Likewise the WOW64 module: Wine enters it from init_wow64() on a path that
     // never sets up TEB->ThreadLocalStoragePointer, and the compiler's TLS sequence reads the TEB
     // through x18, which is not the TEB on the iOS host. TPIDRRO_EL0 (the host thread pointer) is
     // unique per thread and needs no memory access.
@@ -137,6 +139,12 @@ void Unwatch(const void* Ptr) {
  *
  * Ownership is per-slot now, so a pass only retires what it registered. */
 void Clear() {
+  /* Nothing watched anywhere: nothing to retire, so do not look up the thread at all (no TLS access, no
+   * slot scan). Clear() runs after every DFE pass, usually with no watch live. */
+  if (!LiveWatches.load(std::memory_order_relaxed)) {
+    FEX_AllocWatch_Armed = 0;
+    return;
+  }
   const uint64_t Self = CurrentThreadId();
   uint32_t Removed = 0;
   for (auto& E : WatchTable) {
