@@ -577,6 +577,16 @@ namespace Exception {
 static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
 static uintptr_t KiUserExceptionDispatcher;
 
+// tf-diag (MADEIRA local fork, log only, no behaviour change): shared rate limiter for the
+// "[tf-diag]" lines. The first 64 lines are written, after that every 1000th one, each
+// carrying the running count n so a 30k-trap loop stays small. Returns the count, or 0 when
+// this line is skipped.
+static std::atomic<uint32_t> TfDiagCount {0};
+static uint32_t TfDiagTick() {
+  const uint32_t N = TfDiagCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  return (N <= 64 || (N % 1000) == 0) ? N : 0;
+}
+
 struct alignas(16) KiUserExceptionDispatcherStackLayout {
   ARM64_NT_CONTEXT Context;
   uint64_t Pad[4]; // Only present on newer Windows versions, likely for SVE.
@@ -621,6 +631,13 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
     State.gregs[FEXCore::X86State::REG_RSP] = Context.Rsp;
     State.gregs[FEXCore::X86State::REG_RBP] = Context.Rbp;
     CTX->SetFlagsFromCompactedEFLAGS(Thread, Context.EFlags);
+    // tf-diag: only contexts that resume with TF set (the single-step loop), not every resume.
+    if (Context.EFlags & (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)) {
+      if (const uint32_t N = TfDiagTick()) {
+        LogMan::Msg::EFmt("[tf-diag] resume rip={:#x} TF={} n={}", static_cast<uint64_t>(Context.Rip),
+                          (Context.EFlags >> FEXCore::X86State::RFLAG_TF_RAW_LOC) & 1U, N);
+      }
+    }
   }
 
   if ((Context.ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
@@ -915,8 +932,15 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
   }
 
   uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+  const uint32_t TfDiagLiveTF = (EFlags >> FEXCore::X86State::RFLAG_TF_RAW_LOC) & 1U; // tf-diag: live TF before the clear
+  const uint32_t TfDiagCtxTF = (Args->Context.Cpsr >> 21) & 1U;                      // tf-diag: TF as delivered in the context (Cpsr bit 21)
   EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+  if (TfDiagLiveTF) {
+    if (const uint32_t N = TfDiagTick()) {
+      LogMan::Msg::EFmt("[tf-diag] step-clear rip={:#x} n={}", Args->Context.Pc, N);
+    }
+  }
 
   BOOL FirstChance = TRUE; // KiUserExceptionDispatcher takes no second-chance input
   Args->Rec = FEX::Windows::HandleGuestException(Fault, Rec, Args->Context.Pc, Args->Context.X8, Args->Context.X0, FirstChance);
@@ -924,6 +948,14 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
     Args->Context.Cpsr &= ~(1 << 21); // PSTATE.SS
   } else if (Args->Rec.ExceptionCode == EXCEPTION_BREAKPOINT) {
     Args->Context.Pc -= 1;
+  }
+  // tf-diag: ctxTF = Cpsr bit 21 as reconstructed, ctxSS = the same bit as finally delivered
+  // (after the single-step clear). Only TF/step related raises are logged.
+  if (TfDiagLiveTF || TfDiagCtxTF || Args->Rec.ExceptionCode == EXCEPTION_SINGLE_STEP || Args->Rec.ExceptionCode == EXCEPTION_PRIV_INSTRUCTION) {
+    if (const uint32_t N = TfDiagTick()) {
+      LogMan::Msg::EFmt("[tf-diag] raise code={:#x} rip={:#x} ctxTF={} ctxSS={} liveTF={} n={}", static_cast<uint32_t>(Args->Rec.ExceptionCode),
+                        Args->Context.Pc, TfDiagCtxTF, (Args->Context.Cpsr >> 21) & 1U, TfDiagLiveTF, N);
+    }
   }
 
   Context.Sp = reinterpret_cast<uint64_t>(Args);
