@@ -308,6 +308,10 @@ private:
     // Tuple is only valid if we have information about the Source of the Stack Data Node.
     // In it's valid then OpSize is the original source size and Ref is the original source node.
     std::optional<StackMemberData> Source {};
+
+    // Reduced precision: the 64-bit integer (in an FPR) that a FILD m64 converted to StackDataNode,
+    // which a double may not hold exactly. Null unless pushed by PushStackFromInt64.
+    Ref Int64Source {};
   };
 
   // StackData, TopCache need to be always properly set to ensure
@@ -346,6 +350,8 @@ private:
   std::array<Ref, 8> TopOffsetCache {};
   std::array<Ref, 8> TopOffsetAddressCache {};
   std::array<Ref, 8> TopValueCache {};
+  // Reduced precision: exact FILD m64 integer while its source is known in this block.
+  std::array<Ref, 8> TopInt64Cache {};
   std::array<StackSlot, 8> TopValidCache {};
 
   // Are we on the slow path?
@@ -373,6 +379,7 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
   TopOffsetCache.fill(nullptr);
   TopOffsetAddressCache.fill(nullptr);
   TopValueCache.fill(nullptr);
+  TopInt64Cache.fill(nullptr);
   TopValidCache.fill(StackSlot::UNUSED);
 }
 
@@ -459,6 +466,9 @@ inline Ref X87StackOptimization::GetFTW() {
 
 inline void X87StackOptimization::SetX87ValidTag(uint8_t Offset, bool Valid) {
   TopValidCache[Offset] = Valid ? StackSlot::VALID : StackSlot::INVALID;
+  if (!Valid) {
+    TopInt64Cache[Offset] = nullptr;
+  }
   FlushValidPending = true;
 }
 
@@ -485,6 +495,7 @@ inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
 
 inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset, bool SetValid) {
   TopValueCache[Offset] = Value;
+  TopInt64Cache[Offset] = nullptr;
   FlushValuesPending[Offset] = true;
   // mark it valid
   // In some cases we might already know it has been previously set as valid so we don't need to do it again
@@ -594,6 +605,7 @@ inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
   PopContainer(TopOffsetCache);
   PopContainer(TopOffsetAddressCache);
   PopContainer(TopValueCache);
+  PopContainer(TopInt64Cache);
   PopContainer(FlushValuesPending);
   PopContainer(TopValidCache);
   FlushTopPending = true;
@@ -610,6 +622,7 @@ inline void X87StackOptimization::UpdateTopForPush_Slow() {
   PushContainer(TopOffsetCache);
   PushContainer(TopOffsetAddressCache);
   PushContainer(TopValueCache);
+  PushContainer(TopInt64Cache);
   PushContainer(FlushValuesPending);
   PushContainer(TopValidCache);
   FlushTopPending = true;
@@ -713,6 +726,7 @@ Ref X87StackOptimization::SynchronizeStackValues() {
 
     if (Valid == StackSlot::VALID) {
       StoreStackValueAtOffset_Slow(StackMember.StackDataNode, i, false);
+      TopInt64Cache[i] = StackMember.Int64Source;
     }
   }
   { // Set valid tags
@@ -934,6 +948,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         } else { // invalidate all
           if (SlowPath) {
             TopValidCache.fill(StackSlot::INVALID);
+            TopInt64Cache.fill(nullptr);
             FlushValidPending = true;
           } else {
             for (size_t i = 0; i < StackData.size; i++) {
@@ -963,6 +978,22 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         break;
       }
 
+      case OP_PUSHSTACKFROMINT64: {
+        const auto* Op = IROp->C<IROp_PushStackFromInt64>();
+        auto* SourceNode = CurrentIR.GetNode(Op->X80Src);
+
+        if (SlowPath) {
+          UpdateTopForPush_Slow();
+          StoreStackValueAtOffset_Slow(SourceNode);
+          TopInt64Cache[0] = CurrentIR.GetNode(Op->Int64Value);
+        } else {
+          StackMemberInfo Member {SourceNode};
+          Member.Int64Source = CurrentIR.GetNode(Op->Int64Value);
+          StackData.push(Member);
+        }
+        break;
+      }
+
       case OP_COPYPUSHSTACK: {
         const auto* Op = IROp->C<IROp_CopyPushStack>();
         auto Offset = Op->StackLocation;
@@ -984,6 +1015,25 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         Ref NewValue = LoadStackValue(Offset);
 
         IREmit->ReplaceUsesWithAfter(CodeNode, NewValue, CodeNode);
+        break;
+      }
+
+      case OP_READSTACKINT64: {
+        // FIST m64 of the top. While the top is the unchanged value of a FILD m64 (moved only by
+        // FXCH, FLD ST(i) or FST ST(i)), store the loaded integer rather than the rounded double.
+        const auto* Op = IROp->C<IROp_ReadStackInt64>();
+        Ref Result = CurrentIR.GetNode(Op->Converted);
+        if (!SlowPath) {
+          const auto& [Valid, StackMember] = StackData.top(0);
+          if (Valid == StackSlot::VALID && StackMember.Int64Source) {
+            Result = StackMember.Int64Source;
+          }
+        } else if (TopInt64Cache[0]) {
+          // Pushed by a FILD m64 earlier in this block's slow path.
+          Result = TopInt64Cache[0];
+        }
+
+        IREmit->ReplaceUsesWithAfter(CodeNode, Result, CodeNode);
         break;
       }
 
