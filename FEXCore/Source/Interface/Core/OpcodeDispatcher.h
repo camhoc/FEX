@@ -21,6 +21,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <stddef.h>
 #include <utility>
@@ -251,6 +252,15 @@ public:
     return false;
   }
 
+  // MADEIRA fex-moffs-marker: on unless MADEIRA_FEX_MOFFS_MARK=0. Read once per process.
+  static bool MoffsMarkerEnabled() {
+    static const bool Enabled = [] {
+      const char* Env = getenv("MADEIRA_FEX_MOFFS_MARK");
+      return !(Env && Env[0] == '0' && Env[1] == '\0');
+    }();
+    return Enabled;
+  }
+
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
       if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
@@ -261,6 +271,17 @@ public:
 
       if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END)) {
         // Cooperative suspend interrupts can be triggered at any back-edge, the RIP must be reconstructed correctly in such cases
+        return true;
+      }
+
+      // MADEIRA fex-moffs-marker: MOV between AL/AX/EAX/RAX and an absolute address (A0-A3) reaches
+      // memory through its literal operand, which the operand test below does not count, so it got
+      // no guest-opcode marker. A fault on it (a self-modifying-code write trap on a page FEX has
+      // translated code from, a guard page, a write watch) then resumed at the previous marked
+      // instruction and ran the unmarked ones in between a second time. 32-bit code uses this form
+      // for every global it reads or writes. Idea from MetalSharp Wine's FEX patch 0036 (read only,
+      // not copied). MADEIRA_FEX_MOFFS_MARK=0 restores the old behaviour.
+      if ((TableInfo->Flags & X86Tables::InstFlags::FLAGS_MEM_OFFSET) && MoffsMarkerEnabled()) {
         return true;
       }
     }
