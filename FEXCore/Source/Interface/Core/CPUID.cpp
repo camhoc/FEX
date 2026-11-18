@@ -967,6 +967,34 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_15h(uint32_t Leaf) const {
   return Res;
 }
 
+// MADEIRA cpuid-clock-leaf: leaf 0x16, processor frequency information.
+// Leaf 0 says the highest basic leaf is 0x16 and leaf 0x15 describes the TSC, but this leaf answered
+// zero. A program that measures the clock with RDTSC and compares it with the frequency the CPU names
+// finds no named frequency at all, which copy protection and anti-cheat can take for a virtual machine
+// (the MetalSharp project reports that Overwatch's loader stopped right after asking for the clock; that
+// is their finding, not checked here). With MADEIRA_FEX_CPUID_FREQ=1 the base and maximum frequency are
+// the guest TSC's own frequency in MHz (the host counter scaled as leaf 0x15 says), as on Intel CPUs
+// whose TSC runs at the base frequency, and the bus frequency is 100 MHz. Unset or any other value:
+// zero, as before. Read once per process.
+FEXCore::CPUID::FunctionResults CPUIDEmu::Function_16h(uint32_t Leaf) const {
+  FEXCore::CPUID::FunctionResults Res {};
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_CPUID_FREQ");
+    return Env && Env[0] == '1' && Env[1] == '\0';
+  }();
+  if (!Enabled) {
+    return Res;
+  }
+  const uint64_t GuestTSCHz = GetCycleCounterFrequency() << CTX->Config.TSCScale;
+  const uint32_t MHz = static_cast<uint32_t>(GuestTSCHz / 1'000'000);
+  if (MHz) {
+    Res.eax = MHz; // Base frequency
+    Res.ebx = MHz; // Maximum frequency
+    Res.ecx = 100; // Bus (reference) frequency
+  }
+  return Res;
+}
+
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_1Ah(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
   if (Hybrid) {

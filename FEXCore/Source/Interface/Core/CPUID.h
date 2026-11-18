@@ -217,6 +217,7 @@ private:
   FEXCore::CPUID::FunctionResults Function_07h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_0Dh(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_15h(uint32_t Leaf) const;
+  FEXCore::CPUID::FunctionResults Function_16h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_1Ah(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_24h(uint32_t Leaf) const;
   FEXCore::CPUID::FunctionResults Function_4000_0000h(uint32_t Leaf) const;
@@ -300,8 +301,8 @@ private:
 #else
     &CPUIDEmu::Function_Reserved,
 #endif
-    // 0x16: Processor frequency information
-    &CPUIDEmu::Function_Reserved,
+    // 0x16: Processor frequency information (zero unless MADEIRA_FEX_CPUID_FREQ=1)
+    &CPUIDEmu::Function_16h,
     // 0x17: SoC vendor attribute enumeration
     &CPUIDEmu::Function_Reserved,
     // 0x18: Reserved?
