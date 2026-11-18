@@ -28,6 +28,7 @@ $end_info$
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 
 namespace FEXCore::IR {
 
@@ -428,6 +429,22 @@ void OpDispatchBuilder::POPAOp(OpcodeArgs) {
   StoreGPRRegister(X86State::REG_RSP, SP);
 }
 
+// MADEIRA fex-seg64-selector: MOV to FS/GS and POP FS/GS in 64-bit mode.
+// On x86-64 these load only the 16-bit selector; the FS/GS bases live in MSRs and the OS keeps GS
+// pointing at the TEB (the comment in MOVSegOp below says the same, tested on hardware). FEX
+// refused the MOV form with a decode failure (the guest then gets an illegal-instruction exception
+// on every run of it) and the POP form reloaded the cached base from the emulated GDT, which drops
+// the TEB base. Overwatch 2's loader runs the MOV form: bnettest19 log ccc98a0a has 141
+// "We don't support modifying GS/FS selector in 64bit mode!" lines from its thread.
+// Default on. MADEIRA_FEX_SEG64=0 restores the old behaviour. Read once per process.
+static bool Seg64SelectorOnly() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_SEG64");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+  return Enabled;
+}
+
 void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
   const auto SrcSize = OpSizeFromSrc(Op);
   const auto DstSize = OpSizeFromDst(Op);
@@ -458,6 +475,11 @@ void OpDispatchBuilder::POPSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
   default: break; // Do nothing
   }
 
+  // MADEIRA fex-seg64-selector: in 64-bit mode POP FS/GS keeps the base (see Seg64SelectorOnly).
+  if (Is64BitMode && Seg64SelectorOnly() &&
+      (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
+    return;
+  }
   UpdatePrefixFromSegment(NewSegment, SegmentReg);
 }
 
@@ -1281,6 +1303,9 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
       if (!Is64BitMode) {
         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
+      } else if (Seg64SelectorOnly()) {
+        // MADEIRA fex-seg64-selector: 64-bit mode loads the selector only; the base stays.
+        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
       } else {
         LogMan::Msg::EFmt("We don't support modifying GS selector in 64bit mode!");
         DecodeFailure = true;
@@ -1291,6 +1316,9 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
       if (!Is64BitMode) {
         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX);
+      } else if (Seg64SelectorOnly()) {
+        // MADEIRA fex-seg64-selector: 64-bit mode loads the selector only; the base stays.
+        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
       } else {
         LogMan::Msg::EFmt("We don't support modifying FS selector in 64bit mode!");
         DecodeFailure = true;
@@ -1320,17 +1348,19 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
       break;
     case FEXCore::X86State::REG_RBP: // GS
     case FEXCore::X86State::REG_R13: // GS
-      if (Is64BitMode) {
+      if (Is64BitMode && !Seg64SelectorOnly()) {
         Segment = Constant(0);
       } else {
+        // MADEIRA fex-seg64-selector: 64-bit mode reads back the stored selector (Windows: GS 0x2B, FS 0x53).
         Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
       }
       break;
     case FEXCore::X86State::REG_RSP: // FS
     case FEXCore::X86State::REG_R12: // FS
-      if (Is64BitMode) {
+      if (Is64BitMode && !Seg64SelectorOnly()) {
         Segment = Constant(0);
       } else {
+        // MADEIRA fex-seg64-selector: 64-bit mode reads back the stored selector (Windows: GS 0x2B, FS 0x53).
         Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
       }
       break;
