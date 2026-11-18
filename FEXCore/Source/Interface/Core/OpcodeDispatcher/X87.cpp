@@ -743,6 +743,9 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
 
 void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
   DeriveOp(Result, IROp, _F80SCALEStack());
+  if (ReducedPrecisionMode && IROp == OP_F80SQRTSTACK) {
+    X87PrecisionControlF64(0); // iOS-Madeira-GTM: FSQRT honors FCW.PC = single
+  }
   if (ZeroC2) {
     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
   }

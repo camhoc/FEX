@@ -786,6 +786,8 @@ public:
   void FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpResult ResInST0);
   void FTSTF64(OpcodeArgs);
   void X87FLDCWF64(OpcodeArgs);
+  // iOS-Madeira-GTM: FCW.PC = single precision (24 bits) in reduced-precision (F64) mode
+  void X87PrecisionControlF64(uint8_t StackLoc);
   void X87FXTRACTF64(OpcodeArgs);
   void X87LDENVF64(OpcodeArgs);
 
