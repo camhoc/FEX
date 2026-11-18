@@ -1030,9 +1030,27 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_24h(uint32_t Leaf) const {
   return Res;
 }
 
+// MADEIRA fex-hv-leaf-hide: with HideHypervisorBit set (FEX_HIDEHYPERVISORBIT=1) leaf 1 says "no
+// hypervisor", but leaf 0x40000000 still answered "FEXIFEXIEMU" and 0x40000001 FEX's version, so a
+// program that asks those leaves directly still saw an emulator, and one that compares both saw a
+// state no real CPU has. A bare-metal CPU answers zero there; so do these leaves now when the bit is
+// hidden. Idea from MetalSharp Wine's FEX patch 0032 and fork TimmyTurner51 359f4d84 (read only,
+// not copied). Nothing changes while the bit is shown. MADEIRA_FEX_HV_LEAF=0 keeps FEX's answers
+// even when the bit is hidden. Read once per process.
+bool CPUIDEmu::HideHypervisorLeaves() const {
+  static const bool Allowed = [] {
+    const char* Env = getenv("MADEIRA_FEX_HV_LEAF");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+  return Allowed && HideHypervisorBit();
+}
+
 // Hypervisor CPUID information leaf
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0000h(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
+  if (HideHypervisorLeaves()) {
+    return Res;
+  }
   // Maximum supported hypervisor leafs
   // We only expose the information leaf
   //
@@ -1058,6 +1076,9 @@ static_assert(GitString.size() < 32);
 // Hypervisor CPUID information leaf
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0001h(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
+  if (HideHypervisorLeaves()) {
+    return Res;
+  }
   constexpr uint32_t MaximumSubLeafNumber = 2;
   if (Leaf == 0) {
     // EAX[3:0] Is the host architecture that FEX is running under
