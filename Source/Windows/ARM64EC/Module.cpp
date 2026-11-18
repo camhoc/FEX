@@ -1000,6 +1000,17 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   default: ERROR_AND_DIE_FMT("Unknown fault signal"); break;
   }
 
+#ifdef FEX_IOS_HOST
+  // [fex-faultfree] log the first few hits: exception code, guest RIP, guest RSP.
+  {
+    static std::atomic<uint32_t> FaultFreeHits {0};
+    if (FaultFreeHits.fetch_add(1, std::memory_order_relaxed) < 8) {
+      LogMan::Msg::IFmt("[fex-faultfree] SynchronousExceptionHandler code={:#x} rip={:#x} rsp={:#x}", static_cast<uint32_t>(Record.ExceptionCode),
+                        static_cast<uint64_t>(Context.Pc), static_cast<uint64_t>(Context.Sp));
+    }
+  }
+#endif
+
   RaiseException(Thread, Record, Context);
   ERROR_AND_DIE_FMT("This should always noreturn");
 }

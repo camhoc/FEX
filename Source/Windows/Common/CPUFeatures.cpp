@@ -163,9 +163,31 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   HostFeatures.ProcessPID = ProcessPID;
   HostFeatures.ProcessFeatures.HostType = HostType;
   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
-  // Madeira delivers guest faults through its own exception path; keep the
-  // pre-existing (non fault-free) synchronous fault handling.
+  // Madeira delivers guest faults through its own exception path; by default keep
+  // the pre-existing (non fault-free) synchronous fault handling.
+  // [fex-faultfree] MADEIRA_FEX_FAULTFREE=1 (game config line env.MADEIRA_FEX_FAULTFREE = 1)
+  // turns the ARM64EC fault-free path on: FEX then raises guest faults from its
+  // own SynchronousExceptionHandler instead of through a host trap. Any other value,
+  // or unset, keeps the default (off). WOW64 always stays off.
   HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = false;
+  {
+    const char* FaultFree = getenv("MADEIRA_FEX_FAULTFREE");
+    const bool Wanted = FaultFree && FaultFree[0] == '1' && FaultFree[1] == '\0';
+    if (Wanted && HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+      HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = true;
+    }
+    static bool Logged = false;
+    if (!Logged) {
+      Logged = true;
+      if (HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
+        LogMan::Msg::IFmt("[fex-faultfree] on (ARM64EC SynchronousExceptionHandler) rev=fex-faultfree");
+      } else if (Wanted) {
+        LogMan::Msg::IFmt("[fex-faultfree] off (requested, but host is not ARM64EC) rev=fex-faultfree");
+      } else {
+        LogMan::Msg::IFmt("[fex-faultfree] off rev=fex-faultfree");
+      }
+    }
+  }
   /* iOS-Madeira: AVX/AVX2 stay off (titles that check CPUID take their SSE
    * paths), but a game built for AVX dies on its first VEX instruction. The app
    * sets MADEIRA_FEX_AVX=1 for such a game; FEX then runs AVX through its
