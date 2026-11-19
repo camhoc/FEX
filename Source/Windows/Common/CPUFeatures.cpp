@@ -199,7 +199,7 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
    * line env.MADEIRA_FEX_AVX = 2. */
   if (const char* Avx = getenv("MADEIRA_FEX_AVX");
       Avx && (Avx[0] == '1' || (Avx[0] == '2' && Avx[1] == '\0')) && HostType != FEXCore::HostFeatures::HostTypeEnum::Wow64) {
-    HostFeatures.SupportsAVX = true;
+    HostFeatures.ProcessFeatures.SupportsAVX = true;
     HostFeatures.SupportsAES256 = HostFeatures.SupportsAES;
     if (Avx[0] == '1') {
       LogMan::Msg::IFmt("[fex-avx] MADEIRA_FEX_AVX=1: AVX and AVX2 reported and emulated");
