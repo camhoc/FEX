@@ -646,6 +646,36 @@ uint64_t IosJitReverseTranslate(uint64_t Addr) {
   return Addr;
 }
 
+/* bo3-null-call-trace: copy Len bytes of guest memory only if every byte lies in committed,
+ * readable, non-guard memory per NtQueryVirtualMemory; otherwise return false without touching
+ * it. Used by the [null-call] logger in Core.cpp CompileBlock. Log-only callers. */
+bool IosSafeReadGuest(uint64_t Addr, void* Out, uint64_t Len) {
+  if (!Out || Len == 0 || Addr + Len < Addr) {
+    return false;
+  }
+  uint64_t Cur = Addr;
+  const uint64_t End = Addr + Len;
+  while (Cur < End) {
+    MEMORY_BASIC_INFORMATION Info {};
+    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Cur), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+      return false;
+    }
+    const DWORD Prot = Info.Protect & 0xff;
+    const bool Readable = Prot == PAGE_READONLY || Prot == PAGE_READWRITE || Prot == PAGE_WRITECOPY || Prot == PAGE_EXECUTE_READ ||
+                          Prot == PAGE_EXECUTE_READWRITE || Prot == PAGE_EXECUTE_WRITECOPY;
+    if (Info.State != MEM_COMMIT || !Readable || (Info.Protect & PAGE_GUARD)) {
+      return false;
+    }
+    const uint64_t RegionEnd = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+    if (RegionEnd <= Cur) {
+      return false;
+    }
+    Cur = RegionEnd;
+  }
+  __builtin_memcpy(Out, reinterpret_cast<const void*>(Addr), Len);
+  return true;
+}
+
 }  // extern "C"
 
 #endif  // FEX_IOS_HOST

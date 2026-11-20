@@ -1654,6 +1654,8 @@ extern "C" uint64_t IosJitReverseTranslate(uint64_t Addr);
 /* iOS-Madeira ml316: ExitToX64's FFS-bypass counters, defined in Module.cpp and written by
  * the bypass asm in Module.S. Reported below the same way as [cb-entry]. */
 extern "C" uint64_t IosFfsBypassLog[4];
+/* bo3-null-call-trace: fault-free read of guest memory, IosJitAlias.cpp (NtQueryVirtualMemory check, then memcpy). */
+extern "C" bool IosSafeReadGuest(uint64_t Addr, void* Out, uint64_t Len);
 #else
 /* The WOW64 module (libwow64fex.dll) is a plain aarch64 PE with no Module.S, no EC entry thunks
  * and no FFS bypass, so the last two symbols above do not exist in its link. Zeroed storage and an
@@ -1867,6 +1869,46 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     static std::atomic<uint32_t> LowRipReports {0};
     if (LowRipReports.fetch_add(1, std::memory_order_relaxed) < 8)
       LogMan::Msg::IFmt("[low-rip-fault] ml1160 checked guest decode rip={:#x}", GuestRIP);
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    /* iOS-Madeira bo3-null-call-trace (Black Ops III, Nov 20): the game's main thread
+     * reached RIP 0 right after its anti-tamper unpack and the log could not say which
+     * call did it. When a guest CALL lands on a low RIP, the return address is the qword
+     * at guest RSP and the call instruction sits just before it. Log both (plus a few
+     * stack qwords and registers) so the caller and the pointer slot it read can be found
+     * offline from the module bases in the same log. Log-only: no state is changed.
+     * arm64ec (x64 guests) only: the WOW64 module's 32-bit guest needs a different read.
+     * Reads go through IosSafeReadGuest (checked with NtQueryVirtualMemory first).
+     * Off switch: env.MADEIRA_NULL_CALL_TRACE = 0. */
+    static std::atomic<uint32_t> NullCallReports {0};
+    const char* NullCallTrace = std::getenv("MADEIRA_NULL_CALL_TRACE");
+    if (!(NullCallTrace && NullCallTrace[0] == '0') &&
+        NullCallReports.fetch_add(1, std::memory_order_relaxed) < 4) {
+      const uint64_t Rsp = Frame->State.gregs[X86State::REG_RSP];
+      uint64_t Stk[6] {};
+      if (!IosSafeReadGuest(Rsp, Stk, sizeof(Stk))) {
+        LogMan::Msg::EFmt("[null-call] rip={:#x} rsp={:#x} stack unreadable", GuestRIP, Rsp);
+      } else {
+        const uint64_t Ret = Stk[0];
+        uint8_t Code[16] {};
+        LogMan::Msg::EFmt("[null-call] rip={:#x} rsp={:#x} ret={:#x} stk+8..+40: {:#x} {:#x} {:#x} {:#x} {:#x}",
+                          GuestRIP, Rsp, Ret, Stk[1], Stk[2], Stk[3], Stk[4], Stk[5]);
+        if (Ret > sizeof(Code) && IosSafeReadGuest(Ret - sizeof(Code), Code, sizeof(Code))) {
+          LogMan::Msg::EFmt("[null-call] bytes before ret (ret-16..ret-1): {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} "
+                            "{:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                            Code[0], Code[1], Code[2], Code[3], Code[4], Code[5], Code[6], Code[7], Code[8], Code[9], Code[10],
+                            Code[11], Code[12], Code[13], Code[14], Code[15]);
+        } else {
+          LogMan::Msg::EFmt("[null-call] bytes before ret unreadable (ret={:#x} is not a code address: maybe a jmp/ret, not a call)", Ret);
+        }
+        LogMan::Msg::EFmt("[null-call] rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x}",
+                          Frame->State.gregs[X86State::REG_RAX], Frame->State.gregs[X86State::REG_RCX],
+                          Frame->State.gregs[X86State::REG_RDX], Frame->State.gregs[X86State::REG_RBX],
+                          Frame->State.gregs[X86State::REG_RBP], Frame->State.gregs[X86State::REG_RSI],
+                          Frame->State.gregs[X86State::REG_RDI], Frame->State.gregs[X86State::REG_R8],
+                          Frame->State.gregs[X86State::REG_R9]);
+      }
+    }
+#endif
   }
 
 #ifdef FEX_IOS_HOST
