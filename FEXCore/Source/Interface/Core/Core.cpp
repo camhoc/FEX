@@ -1656,6 +1656,8 @@ extern "C" uint64_t IosJitReverseTranslate(uint64_t Addr);
 extern "C" uint64_t IosFfsBypassLog[4];
 /* bo3-null-call-trace: fault-free read of guest memory, IosJitAlias.cpp (NtQueryVirtualMemory check, then memcpy). */
 extern "C" bool IosSafeReadGuest(uint64_t Addr, void* Out, uint64_t Len);
+/* bo3-ring-at: PEB->ImageBaseAddress, IosJitAlias.cpp. */
+extern "C" uint64_t IosMainImageBase();
 #else
 /* The WOW64 module (libwow64fex.dll) is a plain aarch64 PE with no Module.S, no EC entry thunks
  * and no FFS bypass, so the last two symbols above do not exist in its link. Zeroed storage and an
@@ -1777,6 +1779,58 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   auto Thread = Frame->Thread;
   FEXCORE_PROFILE_SCOPED("CompileBlock");
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  /* iOS-Madeira bo3-ring-at (Black Ops III, Nov 21): its main thread ends up in a closed
+   * 41-state loop (read from a mid-run [block-ring] sample), so what matters is the code that
+   * ran just BEFORE the loop started. env.MADEIRA_BLOCK_RING_AT = <hex RVA in the main exe>
+   * (default unset = off; needs env.MADEIRA_BLOCK_RING = 1): the first time that block is
+   * compiled, which is the first time it runs, log this thread's whole ring (4096 block
+   * entries, oldest first) in the usual [block-ring] form, once per process. Log-only: reads
+   * through IosSafeReadGuest and changes no state. Studying only; the game is not changed. */
+  {
+    static std::atomic<uint64_t> RingAtRva {~0ULL};   /* ~0 = not read yet, 0 = off */
+    static std::atomic<bool> RingAtDone {false};
+    uint64_t Rva = RingAtRva.load(std::memory_order_relaxed);
+    if (Rva == ~0ULL) {
+      const char* E = std::getenv("MADEIRA_BLOCK_RING_AT");
+      Rva = (E && *E) ? strtoull(E, nullptr, 16) : 0;
+      RingAtRva.store(Rva, std::memory_order_relaxed);
+    }
+    const uint64_t* Ring = Thread->CurrentFrame->IosBlockRing;
+    if (Rva && Ring && !RingAtDone.load(std::memory_order_relaxed) && IosMainImageBase() && GuestRIP == IosMainImageBase() + Rva &&
+        !RingAtDone.exchange(true, std::memory_order_relaxed)) {
+      constexpr uint32_t N = FEXCore::Core::IosBlockRingEntries;
+      const uint64_t Next = Ring[0] & (N - 1);
+      static const char HexDigits[] = "0123456789abcdef";
+      LogMan::Msg::EFmt("[ring-at] first compile of exe+{:#x} (rip {:#x}) on thread state {}: this thread's last {} block entries, oldest first",
+                        Rva, GuestRIP, static_cast<const void*>(Thread), N);
+      for (uint32_t i = 0; i < N; i++) {
+        const uint64_t Ent = Ring[1 + ((Next + i) & (N - 1))];
+        if (!Ent) {
+          continue;
+        }
+        const uint64_t Rip = Ent & 0xffffffffffffULL;   /* ml1206: high 16 bits = bytes in the block */
+        uint32_t Len = static_cast<uint32_t>(Ent >> 48);
+        if (!Len || Len > 96) {
+          Len = Len ? 96 : 16;
+        }
+        uint8_t Bytes[96];
+        char Hex[96 * 3 + 1] = "?";
+        if (IosSafeReadGuest(Rip, Bytes, Len)) {
+          for (uint32_t k = 0; k < Len; k++) {
+            Hex[k * 3] = HexDigits[Bytes[k] >> 4];
+            Hex[k * 3 + 1] = HexDigits[Bytes[k] & 0xf];
+            Hex[k * 3 + 2] = ' ';
+          }
+          Hex[Len * 3] = 0;
+        }
+        LogMan::Msg::EFmt("[block-ring] -{} {:x}: {}", N - i, Rip, static_cast<const char*>(Hex));
+      }
+      LogMan::Msg::EFmt("[ring-at] end");
+    }
+  }
+#endif
 
 #ifdef FEX_IOS_HOST
   /* ml648: consume any pending Mono-backpatcher event.

@@ -646,6 +646,38 @@ uint64_t IosJitReverseTranslate(uint64_t Addr) {
   return Addr;
 }
 
+/* bo3-ring-at: the main exe's load address, PEB->ImageBaseAddress (PEB+0x10 on 64-bit; mingw's
+ * winternl.h names that field Reserved3[1], so read it by offset). Used by Core.cpp CompileBlock.
+ * The TEB comes from the TSD slot (TPIDRRO_EL0 + IosTebTsdOffset, as Module.cpp IOSLoadTEB does),
+ * NOT NtCurrentTeb(): that reads x18, which iOS clobbers, and this runs from CompileBlock.
+ * Returns 0 when the TEB or PEB is not known yet; the base is cached after the first success. */
+extern "C" uint32_t IosTebTsdOffset;
+uint64_t IosMainImageBase() {
+  static std::atomic<uint64_t> Cached {0};
+  uint64_t Base = Cached.load(std::memory_order_relaxed);
+  if (Base) {
+    return Base;
+  }
+  const uint32_t Off = IosTebTsdOffset;
+  if (!Off) {
+    return 0;
+  }
+  uintptr_t Tpidrro;
+  __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(Tpidrro));
+  Tpidrro &= ~uintptr_t(7);
+  const auto* Teb = *reinterpret_cast<const _TEB* const*>(Tpidrro + Off);
+  if (!Teb) {
+    return 0;
+  }
+  const auto* Peb = reinterpret_cast<const uint8_t*>(Teb->ProcessEnvironmentBlock);
+  if (!Peb) {
+    return 0;
+  }
+  Base = *reinterpret_cast<const uint64_t*>(Peb + 0x10);
+  Cached.store(Base, std::memory_order_relaxed);
+  return Base;
+}
+
 /* bo3-null-call-trace: copy Len bytes of guest memory only if every byte lies in committed,
  * readable, non-guard memory per NtQueryVirtualMemory; otherwise return false without touching
  * it. Used by the [null-call] logger in Core.cpp CompileBlock. Log-only callers. */
