@@ -1852,6 +1852,36 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
           LogMan::Msg::EFmt("[ring-at] {} {:#x}: {}", Tag, Start + Off, static_cast<const char*>(Line));
         }
       };
+      /* bo3-ring-at v3: the ring lines carry at most 96 bytes per entry, but most of the loop's
+       * translations are longer, so the loop could not be replayed offline. Dump the code of every
+       * DISTINCT ring entry once, up to 512 bytes (or the bytes left in its translation), in 32-byte
+       * lines. About 400 distinct entries, under 1 MB of log. */
+      {
+        static uint64_t Seen[FEXCore::Core::IosBlockRingEntries];
+        uint32_t NSeen = 0;
+        for (uint32_t i = 0; i < N; i++) {
+          const uint64_t Ent = Ring[1 + ((Next + i) & (N - 1))];
+          if (!Ent) {
+            continue;
+          }
+          const uint64_t Rip = Ent & 0xffffffffffffULL;
+          bool Dup = false;
+          for (uint32_t j = 0; j < NSeen && !Dup; j++) {
+            Dup = Seen[j] == Rip;
+          }
+          if (Dup) {
+            continue;
+          }
+          Seen[NSeen++] = Rip;
+          uint64_t Left = Ent >> 48;
+          if (!Left || Left > 512) {
+            Left = 512;
+          }
+          Left = (Left + 31) & ~31ULL;
+          DumpLocals("code", Rip, Left);
+        }
+        LogMan::Msg::EFmt("[ring-at] code: {} distinct entries", NSeen);
+      }
       DumpLocals("rsp", G[X86State::REG_RSP] & ~0x1fULL, 0x300);
       DumpLocals("rbp", (G[X86State::REG_RBP] - 0x200) & ~0x1fULL, 0x400);
       LogMan::Msg::EFmt("[ring-at] end");
