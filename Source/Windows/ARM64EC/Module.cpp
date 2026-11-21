@@ -91,6 +91,11 @@ static uint64_t IosEcCodeBitMapValue = 0;
  * [2] = FFS matched but target not EC (fell through to emulation), [3] = last such
  * target. Read by the [ffs-bypass] reporter in Core.cpp's CompileBlock. */
 extern "C" uint64_t IosFfsBypassLog[4];
+/* ffs-peek: labels in Module.S around ExitToX64's native read of the call target (see the comment there). */
+extern "C" char IosFfsPeekBegin[];
+extern "C" char IosFfsPeekEnd[];
+extern "C" char IosFfsNoBypass[];
+uint32_t IosFfsPeekFixup = 1; /* uint32_t, not bool: a 1-byte global here broke an lld adrp/ldr pair before (see IosTebTsdImportFound). MADEIRA_FFS_PEEK_FIXUP=0 turns it off */
 /* Defined in FEXCore Arm64Emitter.cpp; read when the dispatcher and blocks are emitted. */
 extern "C" uint32_t IosEcReturnWithRet;
 
@@ -1423,6 +1428,9 @@ NTSTATUS ProcessInit() {
     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-bcd enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+    const char* FfsPeekOpt = getenv("MADEIRA_FFS_PEEK_FIXUP");
+    IosFfsPeekFixup = (FfsPeekOpt && strcmp(FfsPeekOpt, "0") == 0) ? 0 : 1;
+    LogMan::Msg::IFmt("FEX: ffs-peek enabled={}", IosFfsPeekFixup);
 #endif
   }
 
@@ -1843,6 +1851,42 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
     if (IosDeferAvLog) IosLogAv();   /* ml1055: NOT self-modifying code -- a real fault, always logged */
   }
+
+#ifdef FEX_IOS_HOST
+  /* ffs-peek: a READ fault on ExitToX64's native peek at the x64 call target (Module.S, IosFfsPeekBegin..End).
+   * Resume at IosFfsNoBypass, the path taken when the target is not an FFS, so FEX's frontend meets the page
+   * itself and raises the guest execute fault Windows would. The pc may be the PE VA or wine's pool copy of this
+   * DLL; both are compared in PE space and the resume pc keeps the faulting pc's space. Read faults only: the
+   * peek never writes, so anything else here is a real bug and passes through untouched. */
+  if (IosFfsPeekFixup && Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Exception->NumberParameters >= 2 &&
+      Exception->ExceptionInformation[0] == 0) {
+    auto ToPe = [](uint64_t A) {
+      const uint64_t R = IosJitReverseTranslate(A);
+      return R ? R : A;
+    };
+    const uint64_t Pc = NativeContext->Pc;
+    const uint64_t PeBegin = ToPe(reinterpret_cast<uint64_t>(IosFfsPeekBegin));
+    const uint64_t PeEnd = ToPe(reinterpret_cast<uint64_t>(IosFfsPeekEnd));
+    /* The pc can be the pool copy while ExceptionAddress is already the PE VA (0.2.59 log: 154EDE980 vs 70EE388980).
+     * If the alias table does not cover this DLL's own copy, the pc test alone would miss, so ExceptionAddress
+     * (the same instruction) is tested too. */
+    uint64_t PePc = ToPe(Pc);
+    if (!(PePc >= PeBegin && PePc < PeEnd)) {
+      PePc = ToPe(reinterpret_cast<uint64_t>(Exception->ExceptionAddress));
+    }
+    if (PePc >= PeBegin && PePc < PeEnd) {
+      const uint64_t PeResume = ToPe(reinterpret_cast<uint64_t>(IosFfsNoBypass));
+      NativeContext->Pc = Pc - PePc + PeResume;
+      static std::atomic<uint32_t> FfsPeekCount;
+      const uint32_t N = FfsPeekCount.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (N <= 16 || (N % 1000) == 0) {
+        LogMan::Msg::EFmt("[ffs-peek] #{} read fault at {:X} on target {:X} (read of {:X}) -> normal emulation rev=ffs-peek", N, Pc,
+                          NativeContext->X9, static_cast<uint64_t>(Exception->ExceptionInformation[1]));
+      }
+      return true;
+    }
+  }
+#endif
 
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
