@@ -1906,6 +1906,44 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
                           Frame->State.gregs[X86State::REG_RBP], Frame->State.gregs[X86State::REG_RSI],
                           Frame->State.gregs[X86State::REG_RDI], Frame->State.gregs[X86State::REG_R8],
                           Frame->State.gregs[X86State::REG_R9]);
+        LogMan::Msg::EFmt("[null-call] r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                          Frame->State.gregs[X86State::REG_R10], Frame->State.gregs[X86State::REG_R11],
+                          Frame->State.gregs[X86State::REG_R12], Frame->State.gregs[X86State::REG_R13],
+                          Frame->State.gregs[X86State::REG_R14], Frame->State.gregs[X86State::REG_R15]);
+        /* bo3-null-call-dump (Nov 21): ONCE per process, hex-dump the caller's code
+         * [ret-0x1800, ret+0x400) and the stack [rsp, rsp+0x400) so the lookup that produced
+         * the null pointer can be disassembled offline. Read in 256-byte chunks; an unreadable
+         * chunk is reported and skipped. Log-only, ~260 lines. Studying only: nothing in the
+         * game is changed. Off: env.MADEIRA_NULL_CALL_DUMP = 0. */
+        static std::atomic<bool> NullCallDumped {false};
+        const char* NullCallDump = std::getenv("MADEIRA_NULL_CALL_DUMP");
+        if (!(NullCallDump && NullCallDump[0] == '0') && !NullCallDumped.exchange(true, std::memory_order_relaxed)) {
+          static uint8_t Chunk[256];
+          static const char Hex[] = "0123456789abcdef";
+          auto DumpRange = [&](const char* Tag, uint64_t Start, uint64_t Len) {
+            for (uint64_t Off = 0; Off < Len; Off += sizeof(Chunk)) {
+              const uint64_t At = Start + Off;
+              if (!IosSafeReadGuest(At, Chunk, sizeof(Chunk))) {
+                LogMan::Msg::EFmt("[null-dump] {} {:#x}: unreadable", Tag, At);
+                continue;
+              }
+              for (uint32_t Line = 0; Line < sizeof(Chunk); Line += 32) {
+                char Buf[65];
+                for (uint32_t k = 0; k < 32; k++) {
+                  Buf[k * 2] = Hex[Chunk[Line + k] >> 4];
+                  Buf[k * 2 + 1] = Hex[Chunk[Line + k] & 0xf];
+                }
+                Buf[64] = 0;
+                LogMan::Msg::EFmt("[null-dump] {} {:#x}: {}", Tag, At + Line, static_cast<const char*>(Buf));
+              }
+            }
+          };
+          if (Ret > 0x1800) {
+            DumpRange("code", (Ret - 0x1800) & ~0xffULL, 0x1d00);   /* +0x100 covers the round-down */
+          }
+          DumpRange("stack", Rsp & ~0xffULL, 0x500);
+          LogMan::Msg::EFmt("[null-dump] end (ret={:#x} rsp={:#x})", Ret, Rsp);
+        }
       }
     }
 #endif
