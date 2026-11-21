@@ -1827,6 +1827,33 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         }
         LogMan::Msg::EFmt("[block-ring] -{} {:x}: {}", N - i, Rip, static_cast<const char*>(Hex));
       }
+      /* bo3-ring-at v2: the loop reads only stack and rbp locals, so log the registers and those
+       * locals as they are on entry; with them the loop can be stepped offline. */
+      const auto& G = Frame->State.gregs;
+      LogMan::Msg::EFmt("[ring-at] regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                        G[X86State::REG_RAX], G[X86State::REG_RBX], G[X86State::REG_RCX], G[X86State::REG_RDX],
+                        G[X86State::REG_RSI], G[X86State::REG_RDI], G[X86State::REG_RBP], G[X86State::REG_RSP]);
+      LogMan::Msg::EFmt("[ring-at] regs r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                        G[X86State::REG_R8], G[X86State::REG_R9], G[X86State::REG_R10], G[X86State::REG_R11],
+                        G[X86State::REG_R12], G[X86State::REG_R13], G[X86State::REG_R14], G[X86State::REG_R15]);
+      auto DumpLocals = [&](const char* Tag, uint64_t Start, uint64_t Len) {
+        uint8_t Chunk[32];
+        for (uint64_t Off = 0; Off < Len; Off += sizeof(Chunk)) {
+          char Line[65];
+          if (!IosSafeReadGuest(Start + Off, Chunk, sizeof(Chunk))) {
+            LogMan::Msg::EFmt("[ring-at] {} {:#x}: unreadable", Tag, Start + Off);
+            continue;
+          }
+          for (uint32_t k = 0; k < sizeof(Chunk); k++) {
+            Line[k * 2] = HexDigits[Chunk[k] >> 4];
+            Line[k * 2 + 1] = HexDigits[Chunk[k] & 0xf];
+          }
+          Line[64] = 0;
+          LogMan::Msg::EFmt("[ring-at] {} {:#x}: {}", Tag, Start + Off, static_cast<const char*>(Line));
+        }
+      };
+      DumpLocals("rsp", G[X86State::REG_RSP] & ~0x1fULL, 0x300);
+      DumpLocals("rbp", (G[X86State::REG_RBP] - 0x200) & ~0x1fULL, 0x400);
       LogMan::Msg::EFmt("[ring-at] end");
     }
   }
