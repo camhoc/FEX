@@ -935,10 +935,33 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
       const char* E = getenv("MADEIRA_BLOCK_RING");
       RingOn = (E && *E && *E != '0') ? 1 : 0;
     }
+    /* ml1207 [ring-first] (env MADEIRA_BLOCK_RING_FIRST = 1, log-only, needs MADEIRA_BLOCK_RING):
+     * record a translated block only the first time it runs in the process, so the 4096-entry
+     * ring spans the distinct code path instead of being filled by one hot loop (BO3: each API
+     * name-hash walk alone is ~3500 entries). One byte per translation in a static table; when
+     * the table is full, blocks are recorded every time as before. */
+    static int RingFirst = -1;
+    static uint8_t RingFirstSeen[1u << 21];
+    static std::atomic<uint32_t> RingFirstNext {0};
+    if (RingFirst < 0) {
+      const char* E = getenv("MADEIRA_BLOCK_RING_FIRST");
+      RingFirst = (E && *E == '1') ? 1 : 0;
+    }
     if (RingOn) {
       ARMEmitter::ForwardLabel l_NoRing;
       ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, IosBlockRing));
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_NoRing);
+      /* after the null-ring check: a block first run on a thread without a ring stays unseen */
+      if (RingFirst) {
+        const uint32_t Idx = RingFirstNext.fetch_add(1, std::memory_order_relaxed);
+        if (Idx < sizeof(RingFirstSeen)) {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP3, reinterpret_cast<uint64_t>(&RingFirstSeen[Idx]));
+          ldrb(TMP4.W(), TMP3, 0);
+          (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &l_NoRing);
+          LoadConstant(ARMEmitter::Size::i32Bit, TMP4, 1);
+          strb(TMP4.W(), TMP3, 0);
+        }
+      }
       ldr(TMP2, TMP1, 0);
       LoadConstant(ARMEmitter::Size::i64Bit, TMP3, IosRingEntryRIP);
       add(ARMEmitter::Size::i64Bit, TMP4, TMP1, 8);
