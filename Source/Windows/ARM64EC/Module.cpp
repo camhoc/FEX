@@ -609,6 +609,13 @@ static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT&
   return Result.has_value();
 }
 
+#ifdef FEX_IOS_HOST
+/* madeira [pfaf-keep] (env MADEIRA_EC_PFAF_KEEP = 0 turns it off). rev=pfaf-keep-2. See ntdll
+ * signal_arm64ec.c ios_pfaf_stash: PF/AF go to the guest in CPSR bits 26/27 of the packed context,
+ * and come back in ContextAmd64.EFlags marked with reserved bit 15. */
+uint32_t IosPfAfKeep = 1; /* uint32_t, not bool: see IosFfsPeekFixup */
+#endif
+
 static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, CONTEXT& Context) {
   auto& State = Thread->CurrentFrame->State;
 
@@ -855,6 +862,12 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC)) ? (1U << 29) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC)) ? (1U << 30) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC)) ? (1U << 31) : 0;
+#ifdef FEX_IOS_HOST
+  if (IosPfAfKeep) { // madeira [pfaf-keep]: RES0 bits; ntdll's cpsr_to_eflags maps them for the guest
+    ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC)) ? (1U << 26) : 0;
+    ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC)) ? (1U << 27) : 0;
+  }
+#endif
 
   ECContext.Fpcr = FPCR;
   ECContext.Fpsr = FPSR;
@@ -1159,8 +1172,18 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
                                                (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) |
                                                (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)};
 
+  uint32_t ValidMask = ECValidEFlagsMask;
+#ifdef FEX_IOS_HOST
+  // madeira [pfaf-keep]: ntdll marks a resume whose PF/AF came from the guest's own context with bit 15.
+  if (Context->EFlags & (1U << 15)) {
+    Context->EFlags &= ~(1U << 15);
+    if (Exception::IosPfAfKeep) {
+      ValidMask |= (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC);
+    }
+  }
+#endif
   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
-  Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+  Context->EFlags = (Context->EFlags & ValidMask) | (StateEFlags & ~ValidMask);
   Exception::LoadStateFromECContext(Thread, *Context);
 }
 
@@ -1364,6 +1387,11 @@ NTSTATUS ProcessInit() {
     if (PoolOut && PoolOut[0] == '0') {
       IosEcPoolFastOut = 0;
     }
+    const char* PfAf = getenv("MADEIRA_EC_PFAF_KEEP"); // madeira [pfaf-keep]
+    if (PfAf && PfAf[0] == '0') {
+      Exception::IosPfAfKeep = 0;
+    }
+    LogMan::Msg::EFmt("[pfaf-keep] rev=pfaf-keep-2 xtajit64 {}", Exception::IosPfAfKeep ? "on" : "off (MADEIRA_EC_PFAF_KEEP=0)");
     LogMan::Msg::EFmt("[build-id] Module.S iOS paths present (stamp {}) -- alias xlate and sweep "
                       "gate are compiled in; ExitToX64 FFS bypass {}; EC in-pool fast-out {}",
                       IosEcAsmIosBuilt, IosFfsBypassEnable ? "ENABLED" : "disabled by MADEIRA_EC_FFS_BYPASS=0",
@@ -2346,6 +2374,69 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  * Returns a bitmask of what was actually released so the caller can log it;
  * every branch is reported, so silence never has to be interpreted.
  */
+#ifdef FEX_IOS_HOST
+/* madeira [dr-pass] (env MADEIRA_EC_DEBUG_REGS = 0 turns it off; ntdll reads the same switch and
+ * then never calls this). rev=dr-pass-1.
+ *
+ * x64 debug registers for ARM64EC guest code. FEXCore already implements x86 instruction
+ * breakpoints from State.Dr[0..3]/Dr7 (upstream FEX PR #6045, Frontend.cpp decoder check +
+ * OpDispatchBuilder::BreakpointOp), but the ARM64EC frontend never fills them: Wine's x64 -> ARM64
+ * context conversion drops Dr0-Dr7, and LoadStateFromECContext's copy is disabled
+ * ("if constexpr (false)"). Online: FEX #6099 (Overwatch loader under ARM64EC) - maintainer:
+ * "needs Debug Register support"; MetalSharp-Wine commit 4614051 (Nov 7 2026) passes the debug
+ * registers from ntdll to FEX and says Overwatch's protector uses hardware breakpoints. Our own
+ * code; ideas only.
+ *
+ * ntdll calls this for the CURRENT thread only. Regs = { Dr0, Dr1, Dr2, Dr3, Dr6, Dr7 }.
+ * Op 0: read State into Regs. Op 1: write Regs into State, first invalidating cached blocks at
+ * old/new instruction-breakpoint addresses (same logic as the disabled upstream block). Returns 1
+ * when done, 0 when there is no emulator thread state yet. */
+extern "C" uint32_t BTCpu64IosDebugRegs(uint32_t Op, uint64_t* Regs) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!Thread || !Regs) {
+    return 0;
+  }
+  auto& State = Thread->CurrentFrame->State;
+  if (Op == 0) {
+    for (int i = 0; i < 4; ++i) {
+      Regs[i] = State.Dr[i];
+    }
+    Regs[4] = State.Dr6;
+    Regs[5] = State.Dr7;
+    return 1;
+  }
+  const uint64_t NewDr7 = Regs[5];
+  bool AnyChanged = false;
+  bool Changed[4] {};
+  for (int i = 0; i < 4; ++i) {
+    const uint64_t BPMask = (uint64_t {0b1111} << (16 + 4 * i)) | (uint64_t {0b11} << (2 * i));
+    Changed[i] = Regs[i] != State.Dr[i] || ((NewDr7 ^ State.Dr7) & BPMask);
+    AnyChanged |= Changed[i];
+  }
+  if (AnyChanged && InvalidationTracker && !ProcessTerminating.load(std::memory_order_relaxed)) {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    for (int i = 0; i < 4; ++i) {
+      if (!Changed[i]) {
+        continue;
+      }
+      // Only instruction breakpoints (R/W bits 00) change generated code.
+      if (Regs[i] && ((NewDr7 >> (16 + 4 * i)) & 0b11) == 0) {
+        InvalidationTracker->InvalidateAlignedInterval(Regs[i], 8, false);
+      }
+      if (State.Dr[i] && ((State.Dr7 >> (16 + 4 * i)) & 0b11) == 0) {
+        InvalidationTracker->InvalidateAlignedInterval(State.Dr[i], 8, false);
+      }
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    State.Dr[i] = Regs[i];
+  }
+  State.Dr6 = Regs[4];
+  State.Dr7 = NewDr7;
+  return 1;
+}
+#endif
+
 /* ml618: TEB is passed EXPLICITLY rather than read from x18.
  *
  * This is invoked from wine's pthread_exit_wrapper on a dying thread, so the
