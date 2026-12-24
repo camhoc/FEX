@@ -267,6 +267,46 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
   return InlineTail && InlineTail->SingleInst;
 }
 
+// MADEIRA fex-smc-late-state: a write to a page that also holds the running block's code is trapped. The handler then
+// rebuilds the guest state from the context and runs the instruction again on its own, so that a change to the block itself
+// takes effect. But x87 values, MMX values and the upper AVX halves stay in host registers until the end of the block, so
+// the restart lost them: `fld; mov [next to the code], eax; fstp` stored garbage. When such values exist at this
+// instruction and the write is not to the block's own bytes, true: let the block run on, as for a write to any other code.
+// Off: MADEIRA_FEX_SMC_LATE_STATE=0.
+bool ContextImpl::MustFinishBlockAfterSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t GuestFaultAddress) {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_SMC_LATE_STATE");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+
+  const uint64_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
+  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  if (!Enabled || !InlineTail || !InlineTail->HasLateState || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+    return false;
+  }
+
+  // A store of the JIT is at most 32 bytes.
+  if (IsAddressInCurrentBlock(Thread, GuestFaultAddress, 32)) {
+    return false;
+  }
+
+  auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+  uint64_t StartingHostPC = BlockBegin;
+  std::optional<uint32_t> Current;
+  bool Passed = false;
+  for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+    auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+    RIPEntry += Offset.Size;
+    if (!Passed && HostPC >= StartingHostPC + Offset.IntegerARMPC) {
+      StartingHostPC += Offset.IntegerARMPC;
+      Current = i;
+    } else {
+      Passed = true; // keep walking: the bits follow the last entry
+    }
+  }
+  return Current && (RIPEntry[*Current / 8] >> (*Current % 8)) & 1;
+}
+
 uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
   return InlineTail ? InlineTail->RIP : 0;
@@ -1425,7 +1465,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo) ||
             MadeiraMoffsRip(TableInfo)) { // fex-moffs-rip: MADEIRA_FEX_MOFFS_RIP=1
-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP, Thread->OpDispatcher->HasLateState());
         }
 
         // madeira [jit-inval]: an instruction that failed to decode (NoExec/partial, InstSize 0, no TableInfo)
@@ -3038,26 +3078,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         if (sz > g_madeira_max_alloc_size) g_madeira_max_alloc_size = sz;
       }
 
-      if (idx == 1) {
-        uint64_t rbx = Frame->State.gregs[FEXCore::X86State::REG_RBX];
-        uint64_t rcx = Frame->State.gregs[FEXCore::X86State::REG_RCX];
-        if (rbx >= 0x10000ull && rbx < 0x800000000000ull) {
-          uint64_t rbx_0 = *reinterpret_cast<uint64_t*>(rbx);
-          if (rbx_0 >= 0x10000ull && rbx_0 < 0x800000000000ull) {
-            uint64_t vt = *reinterpret_cast<uint64_t*>(rbx_0);
-            if (vt >= 0x10000ull && vt < 0x800000000000ull) {
-              g_madeira_last_vt = vt;
-              g_madeira_last_vt2 = *reinterpret_cast<uint64_t*>(vt + 0x10);
-            }
-          }
-        }
-        if (rcx >= 0x10000ull && rcx < 0x800000000000ull) {
-          uint64_t bytes = *reinterpret_cast<uint64_t*>(rcx);
-          uint8_t b0 = bytes & 0xff;
-          if (b0 >= 0x20 && b0 <= 0x7e) g_madeira_last_str = bytes;
-        }
-      }
-
       if ((n & 0xFFF) == 0) {
         /* Wall-clock elapsed since first HOT sum — answers "is the game
          * still alive at minute N?" Uses time(NULL) for second resolution. */
@@ -3146,6 +3166,13 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return 0;
   }
 
+#ifdef FEX_IOS_HOST
+  if (!IosUnpublished)
+#endif
+  {
+    Thread->FrontendDecoder->TrapPagesBeforeDecoding(); // MADEIRA fex-early-trap
+  }
+
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
@@ -3164,7 +3191,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
         for (auto& CodePage : Hit->GuestPages) {
-          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE) &&
+              !Thread->FrontendDecoder->TrappedBeforeDecoding(CodePage)) {
             SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
           }
         }
@@ -3305,7 +3333,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
     for (auto CodePage : BlockInfo->CodePages) {
-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE) &&
+          !Thread->FrontendDecoder->TrappedBeforeDecoding(CodePage)) {
         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
       }
     }

@@ -9,6 +9,7 @@ $end_info$
 #include "Common/StringConv.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUID.h"
+#include "Interface/Core/IosSmallRepairs.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CPUID.h>
@@ -719,7 +720,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_04h(uint32_t Leaf) const {
               (7 << 22);  // Associativity - 1 : Claiming 8 way
 
     // 8MB
-    Res.ecx = 0x4000; // Number of sets - 1 : Claiming 16384 sets
+    Res.ecx = MadeiraSmallRepairs() ? 0x3FFF : 0x4000; // Number of sets - 1 : Claiming 16384 sets (MADEIRA fex-small-repairs)
 
     Res.edx = (0 << 0) | // Write-back invalidate
               (0 << 1) | // Cache inclusiveness - Includes lower caches
@@ -1538,7 +1539,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_001Dh(uint32_t Leaf) con
               (7 << 22);  // Associativity - 1 : Claiming 8 way
 
     // 8MB
-    Res.ecx = 0x4000; // Number of sets - 1 : Claiming 16384 sets
+    Res.ecx = MadeiraSmallRepairs() ? 0x3FFF : 0x4000; // Number of sets - 1 : Claiming 16384 sets (MADEIRA fex-small-repairs)
 
     Res.edx = (0 << 0) | // Write-back invalidate
               (0 << 1);  // Cache inclusiveness - Includes lower caches

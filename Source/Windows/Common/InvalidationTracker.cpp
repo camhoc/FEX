@@ -133,6 +133,18 @@ static bool IsFexInternalRange(uint64_t Address, uint64_t Size) {
 }
 #endif
 
+// MADEIRA fex-trap-sibling: iOS pages are 16 KB. When a program makes one 4 KB page writable, ntdll makes the whole 16 KB page
+// writable, and with it goes the write trap of translated code in the other three. That code stayed in the cache, so a later
+// change to it was never seen. Drop the translations of the whole host page; they are made again, with the trap, when run.
+// Off: MADEIRA_FEX_TRAP_SIBLING=0. Read once per process. Off iOS the trap page is 4 KB and nothing changes.
+static bool MadeiraTrapSibling() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_TRAP_SIBLING");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+  return Enabled;
+}
+
 void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
 #ifdef FEX_IOS_HOST
   if (IsFexInternalRange(Address, Size)) {
@@ -187,9 +199,14 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       if (EffectiveRWX) {
         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
         RWXIntervals.Insert(ProtInterval);
+      } else if (RWXDowngrade) {
+        // madeira [fex-rwx-downgrade]: executable but no longer writable, see InvalidationTracker.h
+        RWXIntervals.Remove(ProtInterval);
       }
       if (DEPDisabled && !HasExec) {
         DEPPromotedIntervals.Insert(ProtInterval);
+      } else if (DEPDisabled && RWXDowngrade) {
+        DEPPromotedIntervals.Remove(ProtInterval);
       }
       return true;
 #endif
@@ -230,8 +247,13 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
   }();
 
   if (NeedsInvalidate) {
+    uint64_t InvBase = AlignedBase, InvEnd = AlignedBase + AlignedSize;
+    if (ProtIsWritable(Prot) && MadeiraTrapSibling()) {
+      InvBase &= MADEIRA_TRAP_PAGE_MASK;
+      InvEnd = (InvEnd + MADEIRA_TRAP_PAGE_SIZE - 1) & MADEIRA_TRAP_PAGE_MASK;
+    }
     // IntervalsLock cannot be held during invalidation
-    InvalidateIntervalInternal(AlignedBase, AlignedSize);
+    InvalidateIntervalInternal(InvBase, InvEnd - InvBase);
   }
 }
 
@@ -333,13 +355,18 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
   auto* SectionsBegin = IMAGE_FIRST_SECTION(Nt);
   auto* SectionsEnd = SectionsBegin + Nt->FileHeader.NumberOfSections;
   uint64_t LastExecutableSectionEnd = 0;
+  // MADEIRA fex-raw-section: old linkers leave VirtualSize 0; Windows and ntdll then map SizeOfRawData bytes, which were
+  // taken as no code at all. Off: MADEIRA_FEX_SMALL_REPAIRS=0.
+  const char* SmallRepairs = getenv("MADEIRA_FEX_SMALL_REPAIRS");
+  const bool RawSize = !(SmallRepairs && SmallRepairs[0] == '0' && SmallRepairs[1] == '\0');
 
   for (auto* Section = SectionsBegin; Section != SectionsEnd; Section++) {
     if (Section->Characteristics & IMAGE_SCN_MEM_EXECUTE) {
       std::unique_lock Lock(IntervalsLock);
 
       uint64_t SectionBase = Address + Section->VirtualAddress;
-      uint64_t SectionEnd = SectionBase + Section->Misc.VirtualSize;
+      const uint32_t SectionSize = Section->Misc.VirtualSize || !RawSize ? Section->Misc.VirtualSize : Section->SizeOfRawData;
+      uint64_t SectionEnd = SectionBase + SectionSize;
       XIntervals.Insert({SectionBase, SectionEnd});
       /* iOS-Madeira ml200: FEX reports NOEXEC for libcef code addresses even though the
        * ntdll side proves the map notification arrives and nothing ever removes the
@@ -351,8 +378,8 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
                         SectionBase, SectionEnd);
       LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, SectionEnd);
       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
-        LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
-        RWXIntervals.Insert({SectionBase, SectionBase + Section->Misc.VirtualSize});
+        LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionEnd);
+        RWXIntervals.Insert({SectionBase, SectionEnd});
       }
     }
   }

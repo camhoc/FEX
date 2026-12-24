@@ -19,6 +19,7 @@ struct DebugDataSubblock {
 struct DebugDataGuestOpcode {
   uint64_t GuestEntryOffset;
   ptrdiff_t HostEntryOffset;
+  bool LateState {}; // MADEIRA fex-smc-late-state: see JITCodeTail::HasLateState
 };
 
 /**

@@ -323,6 +323,14 @@ private:
   // If slow path is true, then StackData is always empty.
   FixedSizeStack<StackMemberInfo> StackData;
 
+  // MADEIRA fex-smc-late-state: is part of the x87 state not in the context at this point?
+  bool HasLateState() const {
+    if (SlowPath) {
+      return FlushTopPending || FlushValidPending || std::ranges::any_of(FlushValuesPending, [](bool V) { return V; });
+    }
+    return StackData.TopOffset != 0 || StackData.getValidMask() || StackData.getInvalidMask();
+  }
+
   void InvalidateCaches();
   void InvalidateCachedRegs();
 
@@ -768,6 +776,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
     IREmit->SetCurrentCodeBlock(BlockNode);
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
+      if (IROp->Op == OP_GUESTOPCODE && HasLateState()) {
+        // MADEIRA fex-smc-late-state
+        CurrentIR.GetOp<IROp_Header>(CodeNode)->CW<IROp_GuestOpcode>()->LateState = true;
+      }
       if (!LoweredX87(IROp->Op)) {
         continue;
       }

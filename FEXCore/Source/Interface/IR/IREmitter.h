@@ -602,6 +602,7 @@ protected:
 
   Ref InvalidNode {};
   Ref CurrentCodeBlock {};
+  Ref LastCodeBlockHint {}; // MADEIRA fex-append-hint: the block CreateNewCodeBlockAtEnd linked last
   fextl::vector<Ref> CodeBlocks;
   uint64_t Entry {};
   bool SupportsTSOImm9 {};

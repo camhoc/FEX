@@ -44,6 +44,15 @@ public:
   InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads);
 #endif
   void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot);
+#if defined(ARCHITECTURE_arm64ec)
+  /* madeira [fex-rwx-downgrade] rev=fex-rwx-downgrade-1. From FEX-Emu/FEX PR 6248 (Moonchime,
+   * https://github.com/FEX-Emu/FEX/pull/6248, MIT; open when taken, Dec 20 2026). A page the program made
+   * executable + writable and later executable only stayed listed as writable code: a write to it was let through
+   * (the page went back to writable) instead of giving the program the access violation Windows gives.
+   * FEX's own write traps never get here: they are set with IntervalsLock held shared, inside a syscall callback.
+   * Set once, before the first thread runs, from env.MADEIRA_FEX_RWX_DOWNGRADE (ARM64EC/Module.cpp). */
+  bool RWXDowngrade {false};
+#endif
   // Called when fetching guest code from `Address` was refused. Returns true if the OS considers it executable, in which case it
   // is now tracked and execution should be retried. Not every mapping or protection change is notified, so the tracked intervals
   // can be missing executable memory.

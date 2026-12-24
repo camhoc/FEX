@@ -94,6 +94,13 @@ public:
     ExecutableRangeBase = ExecutableRangeEnd = 0;
   }
 
+  // MADEIRA fex-early-trap: from here on this compile sets the write trap of a page before it reads code from it.
+  // Only for a compile that is published and holds the code invalidation mutex.
+  void TrapPagesBeforeDecoding();
+  bool TrappedBeforeDecoding(uint64_t Page) const {
+    return EarlyTrapPages.contains(Page);
+  }
+
 private:
   // To pass any information from instruction prefixes
   // down into the actual instruction handling machinery.
@@ -231,6 +238,11 @@ private:
   uint64_t NextBlockStartAddress {~0ULL};
 
   DecodedBlockInformation BlockInfo;
+
+  // MADEIRA fex-early-trap
+  void AddCodePage(uint64_t Page);
+  bool EarlyTrap {};
+  fextl::set<uint64_t> EarlyTrapPages;
   fextl::set<uint64_t> CurrentBlockTargets;
   fextl::set<uint64_t> BlocksToDecode;
   fextl::set<uint64_t> VisitedBlocks;

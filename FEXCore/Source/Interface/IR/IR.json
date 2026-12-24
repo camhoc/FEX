@@ -190,8 +190,9 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode u32:$GuestEntryOffset": {
-        "Desc": ["Marks the beginning of a guest opcode"],
+      "GuestOpcode u32:$GuestEntryOffset, i1:$LateState{false}": {
+        "Desc": ["Marks the beginning of a guest opcode",
+                 "LateState: some guest state (x87, MMX, upper AVX halves) is only in host registers here, not in the context"],
         "HasSideEffects": true
       },
 

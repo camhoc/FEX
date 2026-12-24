@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "Interface/Core/CPUBackend.h"
+#include "Interface/Core/IosSmallRepairs.h"
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/SpinWaitLock.h>
 
@@ -916,6 +917,10 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
             Tear = true;
             FEXCORE_TELEMETRY_SET(TYPE_CAS_16BIT_TEAR, 1);
           }
+        } else if (MadeiraSmallRepairs()) {
+          // MADEIRA fex-small-repairs: another thread changed the upper byte after it was loaded. The failed CAS left the
+          // new value in ExpectedUpper; without it this returned the expected value and the guest took the store as done.
+          ActualUpper = ExpectedUpper;
         }
 
         ActualLower = ExpectedLower;

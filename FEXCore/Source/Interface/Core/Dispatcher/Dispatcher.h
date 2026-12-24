@@ -133,6 +133,7 @@ private:
     ARMEmitter::ForwardLabel Table;
   };
 
+  void RestoreGuestNZCVForFallback();
   void EmitF64Sin();
   void EmitF64Cos();
   void EmitF64Tan();

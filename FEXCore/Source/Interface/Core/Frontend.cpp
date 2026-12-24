@@ -1786,12 +1786,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       if (OpMinPage != CurrentCodePage) {
         CurrentCodePage = OpMinPage;
-        BlockInfo.CodePages.insert(CurrentCodePage);
+        AddCodePage(CurrentCodePage);
       }
 
       if (OpMaxPage != CurrentCodePage) {
         CurrentCodePage = OpMaxPage;
-        BlockInfo.CodePages.insert(CurrentCodePage);
+        AddCodePage(CurrentCodePage);
       }
 
       LastFieldReadSize = 0;
@@ -1933,6 +1933,29 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   }
 }
 
+// MADEIRA fex-early-trap: the write trap was set after a block had been decoded and compiled. A write another thread made
+// in between raised no fault, so nothing threw the block away and the old code ran from then on. Set before the first
+// byte is read, the trap makes that writer wait for this compile and then drop its block.
+// Off: MADEIRA_FEX_EARLY_TRAP=0. Read once per process.
+void Decoder::TrapPagesBeforeDecoding() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_EARLY_TRAP");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+  if (Enabled) {
+    EarlyTrap = true;
+    AddCodePage(CurrentCodePage);
+  }
+}
+
+void Decoder::AddCodePage(uint64_t Page) {
+  BlockInfo.CodePages.insert(Page);
+  if (EarlyTrap && !EarlyTrapPages.contains(Page) && !Thread->LookupCache->PageHasCode(Page)) {
+    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
+    EarlyTrapPages.insert(Page);
+  }
+}
+
 bool Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   BlockInfo.TotalInstructionCount = 0;
@@ -1985,6 +2008,8 @@ bool Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
 
   BlockInfo.CodePages = {CurrentCodePage};
+  EarlyTrap = false;
+  EarlyTrapPages.clear();
 
   EntryBlock = true;
   FinalInstruction = false;

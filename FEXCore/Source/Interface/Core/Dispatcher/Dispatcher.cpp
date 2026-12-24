@@ -16,6 +16,7 @@
 #include "Interface/Core/Dispatcher/Arm64ECFastLocks.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/IosProfMap.h"
+#include "Interface/Core/IosSmallRepairs.h"
 #include "Interface/Core/LookupCache.h"
 #include "Utils/MemberFunctionToPointer.h"
 
@@ -1454,6 +1455,17 @@ void Dispatcher::EmitF64ToExtF80() {
   (void)Bind(&Done);
 }
 
+// MADEIRA fex-small-repairs: the range checks of the x87 helpers below change NZCV, which holds the guest's flags. The
+// handler a fallback calls saves and restores what it finds there, so `cmp; fsin; jz` jumped on the range check. The
+// atan and log2 helpers already put the saved flags back first; the others did not.
+void Dispatcher::RestoreGuestNZCVForFallback() {
+  if (!MadeiraSmallRepairs()) {
+    return;
+  }
+  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
+  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+}
+
 void Dispatcher::EmitF64Sin() {
   F64SinHandlerAddress = GetCursorAddress<uint64_t>();
 
@@ -1550,6 +1562,7 @@ void Dispatcher::EmitF64Sin() {
 
   // Fallback path.
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QReg::q4, ARMEmitter::QReg::q5, ARMEmitter::Reg::rsp, 32);
   ldp<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, 64);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
@@ -1672,6 +1685,7 @@ void Dispatcher::EmitF64Cos() {
 
   // Fallback path.
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64COS].ABIHandler));
@@ -1813,6 +1827,7 @@ void Dispatcher::EmitF64Tan() {
 
   // Fallback path.
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64TAN].ABIHandler));
@@ -1891,6 +1906,7 @@ void Dispatcher::EmitF64Scale() {
 
   // Fallback path.
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64SCALE].ABIHandler));
   ldr(TMP4, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64SCALE].Func));
@@ -1984,6 +2000,7 @@ void Dispatcher::EmitF64F2XM1() {
 
   // Fallback path.
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64F2XM1].ABIHandler));
@@ -2679,6 +2696,7 @@ void Dispatcher::EmitF64FPREM() {
   ret();
 
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP4);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
@@ -2769,6 +2787,7 @@ void Dispatcher::EmitF64FPREM1() {
   ret();
 
   (void)Bind(&Fallback);
+  RestoreGuestNZCVForFallback();
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP4);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);

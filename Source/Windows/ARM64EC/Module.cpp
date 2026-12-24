@@ -2503,6 +2503,17 @@ NTSTATUS ProcessInit() {
   }
 #endif
   InvalidationTracker.emplace(*CTX, Threads);
+#ifdef FEX_IOS_HOST
+  {
+    /* madeira [fex-rwx-downgrade] (InvalidationTracker.h): program names separated by ';' or ',', or 1 for every 64-bit
+     * program of the session. Unset, empty or 0: nothing changes. */
+    const char* Downgrade = getenv("MADEIRA_FEX_RWX_DOWNGRADE");
+    if (Downgrade && (!strcmp(Downgrade, "1") || IosNameInList(Downgrade, AppConfigName.c_str()))) {
+      InvalidationTracker->RWXDowngrade = true;
+      LogMan::Msg::EFmt("[fex-rwx-downgrade] rev=fex-rwx-downgrade-1 on for {} (MADEIRA_FEX_RWX_DOWNGRADE=0 turns it off)", AppConfigName);
+    }
+  }
+#endif
   {
     // MADEIRA fex-code-read-safe (MetalSharp FEX 0150 port). Default off; MADEIRA_FEX_CODE_READ_SAFE=1 turns it on.
     const char* CodeReadOpt = getenv("MADEIRA_FEX_CODE_READ_SAFE");
@@ -2793,7 +2804,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       // MADEIRA: a hot page was not invalidated, and the blocks compiled from it check their own code, so
       // its writes never need the inline single step.
       if (!SmcHotPage && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & ~(IosSmcTrapPageSize - 1), IosSmcTrapPageSize)) {
+          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & ~(IosSmcTrapPageSize - 1), IosSmcTrapPageSize) &&
+          !CTX->MustFinishBlockAfterSMC(Thread, NativeContext->Pc, FaultAddress)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
         // MADEIRA: one line per fault flooded the log (a data write next to its code faults thousands of

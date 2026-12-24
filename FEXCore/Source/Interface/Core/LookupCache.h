@@ -378,6 +378,13 @@ public:
     return Shared->AddBlockExecutableRange(Addresses, Start, Length, lk);
   }
 
+  // MADEIRA fex-early-trap: whether a published block already covers this page, which then has its write trap
+  bool PageHasCode(uint64_t Page) {
+    auto lk = Shared->AcquireReadLock();
+    auto It = Shared->CodePages.find(Page >> 12);
+    return It != Shared->CodePages.end() && !It->second.empty();
+  }
+
   // Adds to Guest -> Host code mapping
   void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(

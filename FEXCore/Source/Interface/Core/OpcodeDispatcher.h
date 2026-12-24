@@ -1368,6 +1368,13 @@ public:
     RegCache.Partial &= ~Mask;
   }
 
+  // MADEIRA fex-smc-late-state: MMX registers or upper AVX halves written in this block and not yet stored to the context.
+  // The x87 stack is tracked by its own pass.
+  bool HasLateState() const {
+    const uint64_t MMMask = ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
+    return (RegCache.Written & (MMMask | (~0ull << AVXHigh0Index))) != 0;
+  }
+
   IR::OpSize GetGPROpSize() const {
     return Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
   }

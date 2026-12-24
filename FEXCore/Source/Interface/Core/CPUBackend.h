@@ -105,7 +105,11 @@ namespace CPU {
       // If this block represents a single guest instruction.
       bool SingleInst;
 
-      uint8_t _Pad[3];
+      // MADEIRA fex-smc-late-state: some guest instruction in this block starts with x87, MMX or upper AVX values that are
+      // only in host registers. One bit per RIP entry, set for those instructions, follows the RIP entries.
+      bool HasLateState;
+
+      uint8_t _Pad[2];
     };
 
     /**

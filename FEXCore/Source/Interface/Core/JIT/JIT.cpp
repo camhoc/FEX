@@ -1409,6 +1409,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCodeImpl(uint64_t Entry, uint64_t 
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
+      JITBlockTail.HasLateState |= GuestOpcode.LateState;
+    }
+
+    if (JITBlockTail.HasLateState) {
+      const size_t Bytes = (DebugData->GuestOpcodes.size() + 7) / 8;
+      memset(JITRIPEntriesLocation, 0, Bytes);
+      for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
+        JITRIPEntriesLocation[i / 8] |= uint8_t(DebugData->GuestOpcodes[i].LateState) << (i % 8);
+      }
+      JITRIPEntriesLocation += Bytes;
     }
   }
 
