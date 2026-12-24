@@ -61,8 +61,10 @@ constexpr std::array<X86InstInfo, MAX_SECOND_MODRM_TABLE_SIZE> SecondModRMTableO
     // REG /7
     {((3 << 3) | 0), 1, X86InstInfo{"", TYPE_ARCH_DISPATCHER, FLAGS_NONE, 0, { .Indirect = ModRM_ArchSelect_LUT[ENTRY_3_0] }}},
     {((3 << 3) | 1), 1, X86InstInfo{"RDTSCP",   TYPE_INST,    FLAGS_NONE, 0}},
-    {((3 << 3) | 2), 1, X86InstInfo{"MONITORX", TYPE_PRIV,    FLAGS_NONE, 0}},
-    {((3 << 3) | 3), 1, X86InstInfo{"MWAITX",   TYPE_PRIV,    FLAGS_NONE, 0}},
+    // iOS-Madeira: user-mode instructions on AMD; decoded so MonitorXOp/MWaitXOp can run them
+    // when env.MADEIRA_FEX_ZEN2_OPS = 1 (they raise the invalid-opcode exception otherwise)
+    {((3 << 3) | 2), 1, X86InstInfo{"MONITORX", TYPE_INST,    FLAGS_NONE, 0}},
+    {((3 << 3) | 3), 1, X86InstInfo{"MWAITX",   TYPE_INST,    FLAGS_NONE, 0}},
     {((3 << 3) | 4), 1, X86InstInfo{"CLZERO",   TYPE_INST,    GenFlagsSameSize(SIZE_64BITDEF) | FLAGS_DEBUG_MEM_ACCESS, 0}},
     {((3 << 3) | 5), 1, X86InstInfo{"",         TYPE_INVALID, FLAGS_NONE, 0}},
     {((3 << 3) | 6), 1, X86InstInfo{"",         TYPE_INVALID, FLAGS_NONE, 0}},

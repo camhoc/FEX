@@ -10,21 +10,36 @@ $end_info$
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
+#include "Interface/Core/IosMultiblock.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <array>
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/fextl/set.h>
+
+#include <cstdlib>
+
+// madeira [exec-track]: see Source/Windows/ARM64EC/Module.cpp. On only with env MADEIRA_FEX_EXEC_TRACK=1.
+static bool MadeiraExecTrackOn() {
+  static const bool On = [] {
+    const char* Env = std::getenv("MADEIRA_FEX_EXEC_TRACK");
+    return Env && Env[0] == '1' && Env[1] == '\0';
+  }();
+  return On;
+}
 
 namespace FEXCore::Frontend {
 #include "Interface/Core/VSyscall/VSyscall.inc"
@@ -137,7 +152,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
 uint8_t Decoder::ReadByte() {
   std::optional<uint8_t> Byte = PeekByte(0);
   if (!Byte || InstructionSize == MAX_INST_SIZE) {
-    HitNonExecutableRange = true;
+    SetNonExecutable(InstructionSize);
     // Pretend we read 0, the main decode loop will see HitNonExecutableRange and rollback the instruction.
     return 0;
   }
@@ -149,8 +164,10 @@ uint8_t Decoder::ReadByte() {
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
+  // MADEIRA fex-code-read-safe (MetalSharp FEX 0150): a page another thread locks meanwhile reads as not executable.
+  uint8_t Byte;
+  if (CheckRangeExecutable(ByteAddress, 1) == 1 && GuestCodeRead::Copy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
+    return Byte;
   } else {
     return std::nullopt;
   }
@@ -164,10 +181,9 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   auto ReadableSize = CheckRangeExecutable(Address, Size);
-  if (ReadableSize == Size) {
-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
-  } else {
-    HitNonExecutableRange = true;
+  // MADEIRA fex-code-read-safe (MetalSharp FEX 0150): a page another thread locks meanwhile reads as not executable.
+  if (ReadableSize != Size || !GuestCodeRead::Copy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
+    SetNonExecutable(InstructionSize + std::abs(ReadableSize));
     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
     Res = 0;
   }
@@ -1123,6 +1139,35 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     // A decode error can be caused by substituting zero for an inaccessible
     // instruction byte, so the instruction fetch fault takes priority.
     if (HitNonExecutableRange) {
+#ifdef FEX_IOS_HOST
+      /* madeira-bcd partial-size (env MADEIRA_FEX_PARTIAL_SIZE = 0 turns it off). Idea from FEX-Emu/FEX issue #6141
+       * ("[Overwatch]: hang ~2 min after launch", MIT; our own code): InstSize is only set when decoding finishes,
+       * so when the zero FEX substitutes for an unreadable byte makes the decoder bail out early, InstSize is still
+       * 0 although InstructionSize bytes WERE read from executable memory. That returned NOEXEC_INST, i.e. a fault
+       * at the readable instruction start, and a decrypt-on-fault handler (Blizzard's loader) sees nothing to
+       * unlock there and resumes into the same fault forever. Hardware reports the first unreadable byte: treat
+       * it as a partial decode of the bytes actually read. */
+      static int PartialSizeMode = -1;   /* plain int: word-sized global, matching the iOS relocation guards */
+      if (PartialSizeMode < 0) {
+        const char* Opt = getenv("MADEIRA_FEX_PARTIAL_SIZE");
+        PartialSizeMode = (Opt && Opt[0] == '0') ? 0 : 1;
+      }
+      if (PartialSizeMode && !DecodeInst->InstSize && InstructionSize > 0 && InstructionSize < MAX_INST_SIZE) {
+        DecodeInst->InstSize = InstructionSize;
+        static std::atomic<uint32_t> PartialSizeCount {0};
+        const uint32_t N = PartialSizeCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (N <= 16) {
+          LogMan::Msg::EFmt("[partial-size] #{} pc {:#x}: decode stopped after {} readable bytes -> partial fault at {:#x} "
+                            "rev=partial-size", N, PC, InstructionSize, PC + InstructionSize);
+        }
+      }
+#endif
+      // Decoding continues with zeroes after the first inaccessible byte, so this can't rely on where it stopped.
+      // madeira [exec-track]: only with MADEIRA_FEX_EXEC_TRACK=1, so the default decode result is unchanged. After
+      // partial-size (above): with the switch on, the exact offset of the first refused byte wins.
+      if (MadeiraExecTrackOn()) {
+        DecodeInst->InstSize = NonExecutableOffset;
+      }
       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
     }
 
@@ -1139,7 +1184,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     return DecodedBlockStatus::INVALID_INST;
   }
 
-  if (CTX->AreMonoHacksActive()) {
+  if (CTX->IsUnityRingbufferHackActive()) { // madeira [unity-player]: was AreMonoHacksActive()
     // Unity uses a standard SPSC ringbuffer with cached read/write pointers and thread waiting flags at the following
     // offsets, which are consistent between 32-bit and 64-bit Unity versions from 2015 onwards.
     auto IsKnownAtomicDisplacement = [](uint64_t Displacement) {
@@ -1170,10 +1215,10 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
-    if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
+    if (!DecodesPastCall(ExecutableRangeWritable, CTX->AreMonoHacksActive())) {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
-      // raw performance and disable tracking past calls for mono generated code.
+      // raw performance and disable tracking past calls for mono generated code (on iOS, all writable code: IosMultiblock.h).
       return;
     }
 

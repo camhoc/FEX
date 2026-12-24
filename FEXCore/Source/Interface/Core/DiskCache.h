@@ -128,7 +128,9 @@ namespace DiskCache {
     CodeHitData& operator=(const CodeHitData&) = delete;
   };
 
-  using Index = fextl::robin_map<uint64_t, IndexCacheHead>;
+  // madeira [aot-diskcache] rev=aot-diskcache-4: the entry lives behind a pointer. robin_map keeps its buckets at most half full
+  // and doubles by copying, so with 120-byte entries inside the buckets an index of 471 thousand blocks took about 134 MB.
+  using Index = fextl::robin_map<uint64_t, fextl::unique_ptr<IndexCacheHead>>;
 
   class FOZFile {
   public:
@@ -150,6 +152,10 @@ namespace DiskCache {
     }
     ssize_t Size();
     bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+    // madeira [aot-diskcache] rev=aot-diskcache-4: cut a record that was only half written. ExpectedSize: the file size it was seen at.
+    bool CutTornTail(uint64_t ExpectedSize, uint64_t GoodSize);
+#endif
     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
 
@@ -169,8 +175,17 @@ namespace DiskCache {
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
     bool Full() const {
-      return MaxSizeReached;
+      return MaxSizeReached.load(std::memory_order_relaxed);
     }
+#ifdef FEX_IOS_HOST
+    // madeira [aot-diskcache]: for the init log line only.
+    uint64_t GetCacheFileSize() const {
+      return CacheFileSize.load(std::memory_order_relaxed);
+    }
+    uint64_t GetMaxFileSize() const {
+      return MaxFileSize();
+    }
+#endif
 
   private:
     // stores run on the Writer, so returning quick isn't as important
@@ -179,10 +194,11 @@ namespace DiskCache {
 
     FOZFile CacheFOZ;
     uint8_t* CacheFileMapping = nullptr;
-    std::atomic<uint64_t> CacheFileSize;
+    uint64_t CacheFileMappingSize = 0;
+    std::atomic<uint64_t> CacheFileSize {0};
     FOZFile IndexFOZ;
     bool ReadOnly = false;
-    bool MaxSizeReached = false;
+    std::atomic<bool> MaxSizeReached {false}; // set by the Writer thread, read by Store
 
     FEX_CONFIG_OPT(MaxFileSize, DISKCACHEMAXFILESIZE);
   };

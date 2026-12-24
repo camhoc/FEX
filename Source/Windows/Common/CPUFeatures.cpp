@@ -155,11 +155,77 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
 
     HostFeatures.SupportsTSOImm9 = Has("LRCPC2", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLELRCPC2);
     HostFeatures.SupportsAFP = (Override & FEXCore::Config::HostFeatures::ENABLEAFP) && !Has("AFP", '0');
+    // fex-apple-features (ported from BCD 0.1.1023 tools/patch-fex-ios-apple-features.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only,
+    // see LICENSE-BCD.md; modified for Madeira 2026-12-21: log text). Opt-in Apple-core features confirmed by the app's sysctl probe.
+    {
+      const char* AppleOpt = getenv("MADEIRA_FEX_APPLE_FEATURES");
+      if (AppleOpt && AppleOpt[0] == '1' && !AppleOpt[1]) {
+        HostFeatures.SupportsCSSC = Has("CSSC", '1');
+        HostFeatures.SupportsFRINTTS = Has("FRINTTS", '1');
+        // madeira [rpres-needs-afp]: the 12-bit estimates of RPRES exist only while FPCR.AH is 1, and FEX sets AH only with
+        // SupportsAFP (off here unless FEX_HOSTFEATURES has enableafp). Without AH the JIT's bare frecpe/frsqrte give 8 bits
+        // where RCPPS/RSQRTPS promise about 11.
+        HostFeatures.SupportsRPRES = Has("RPRES", '1') && HostFeatures.SupportsAFP;
+        LogMan::Msg::IFmt("FEX: apple-features CSSC={} FRINTTS={} RPRES={} (MADEIRA_FEX_APPLE_FEATURES=1)",
+                          HostFeatures.SupportsCSSC, HostFeatures.SupportsFRINTTS, HostFeatures.SupportsRPRES);
+      }
+    }
     LogMan::Msg::IFmt("FEX: ml1231 iOS ARM64EC host features: LRCPC2={} AFP={} (probe {})", HostFeatures.SupportsTSOImm9,
                       HostFeatures.SupportsAFP, Probe ? Probe : "none");
   }
 #endif
-  HostFeatures.CPUMIDRs.push_back(0u);
+  /* madeira [cpu-identity-2] (fex-cpu-count, FEX patch 0005 reworked): one CPUMIDRs entry per processor.
+   * The iOS host has no MIDR registry to read, and this pushed ONE entry, so FEXCore's CPUID
+   * (Cores = CPUMIDRs.size()) said 1 logical processor while the PEB, GetSystemInfo, KUSER_SHARED_DATA,
+   * SystemLogicalProcessorInformationEx and (with cpu-identity) the registry said 8. Overwatch 2's loader
+   * crashed at 5 s with 8 CentralProcessor keys and 1 CPUID processor, and ran with 1 and 1.
+   *
+   * The count is the PEB's NumberOfProcessors, which init_peb (build/ntdll-unix/env_ios.c) set from
+   * madeira_reported_cpu_count() = `madeira_peb_cpu_count ? madeira_peb_cpu_count : cpu_count`, the same
+   * expression the registry writer (server_ios.c, ios_hw_registry_publish) uses for its key count. So the two
+   * sides cannot diverge. Upstream FEX counts the CentralProcessor keys instead (the non-iOS branch below); we
+   * count them too, as a check: if the session's registry has a different number of keys (it was written by
+   * the session's first process, which may have run with other settings), CPUID follows the registry the
+   * program sees and the log says MISMATCH. All entries are MIDR 0, as the single one was: nothing is called
+   * hybrid and the brand is unchanged. Capped at 64 (8-bit CPUID fields, one processor group).
+   * Off: MADEIRA_FEX_CPU_COUNT=0, or the master MADEIRA_CPU_IDENTITY=0 (FEXCore CPUID.cpp reads the same
+   * two variables for the HTT bit and leaf 0xB). */
+  {
+    const auto EnvOff = [](const char* Name) {
+      const char* E = getenv(Name);
+      return E && E[0] == '0' && E[1] == '\0';
+    };
+    const bool CountOn = !EnvOff("MADEIRA_CPU_IDENTITY") && !EnvOff("MADEIRA_FEX_CPU_COUNT");
+    uint32_t Count = 1;
+    uint32_t PebCount = 0;
+    uint32_t Keys = 0;
+    if (CountOn) {
+      const auto* Peb = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb;
+      PebCount = Peb ? Peb->NumberOfProcessors : 0;
+      Count = PebCount == 0 ? 1 : PebCount > 64 ? 64 : PebCount;
+      // Upstream's way of counting (the non-iOS branch): open CentralProcessor\0, \1, ... until one is missing.
+      while (Keys < 64) {
+        HKEY Key = OpenProcessorKey(Keys);
+        if (!Key) {
+          break;
+        }
+        RegCloseKey(Key);
+        ++Keys;
+      }
+      if (Keys && Keys != Count) {
+        Count = Keys;
+      }
+    }
+    HostFeatures.CPUMIDRs.assign(Count, 0u);
+    if (!CountOn) {
+      LogMan::Msg::IFmt("[cpu-identity] rev=cpu-identity-2 cpu-count off: CPUID reports 1 CPU (MADEIRA_FEX_CPU_COUNT=0 or MADEIRA_CPU_IDENTITY=0)");
+    } else if (!Keys) {
+      LogMan::Msg::IFmt("[cpu-identity] rev=cpu-identity-2 cpu-count {} CPUs reported through CPUID (peb={}, no CentralProcessor keys)", Count, PebCount);
+    } else {
+      LogMan::Msg::IFmt("[cpu-identity] rev=cpu-identity-2 cpu-count {} CPUs reported through CPUID (peb={} registry={} {})", Count, PebCount,
+                        Keys, Keys == PebCount ? "MATCH" : "MISMATCH: following the registry");
+    }
+  }
   HostFeatures.ProcessPID = ProcessPID;
   HostFeatures.ProcessFeatures.HostType = HostType;
   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;

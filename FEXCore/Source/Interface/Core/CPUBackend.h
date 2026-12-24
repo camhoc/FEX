@@ -167,6 +167,9 @@ namespace CPU {
     // in flight), -2 = raced out. Caller must have established via the sweep
     // gate that this thread is outside emitted code (InSimulation == 0).
     int IosRemoteMigrateStale(const fextl::shared_ptr<CodeBuffer>& LatestBuf);
+    // madeira [dead-thread-codebuf]: the same for a thread whose host thread has ENDED (it will never run again).
+    // Returns the size of the generation it let go, 0 when there was nothing to do.
+    size_t IosReleaseEndedThread(const fextl::shared_ptr<CodeBuffer>& LatestBuf);
     SharedCodeBufferManager& GetCodeBufferManager() {
       return SharedCodeBuffers;
     }

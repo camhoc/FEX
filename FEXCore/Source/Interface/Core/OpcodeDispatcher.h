@@ -27,6 +27,8 @@
 #include <utility>
 #include <xxhash.h>
 
+extern "C" uint32_t FEX_MadeiraVmetaLoadFence; // madeira [vmeta-load-fence], Core.cpp
+
 namespace FEXCore::IR {
 enum class VectorCompareType {
   // SSE comparisons.
@@ -261,6 +263,16 @@ public:
     return Enabled;
   }
 
+  // MADEIRA multiblock-fault-rip: on unless MADEIRA_FEX_MB_FAULT_RIP=0. Read once per process; the JIT side
+  // (JIT.cpp, IosMbFaultRipEnabled) reads the same variable and logs the rev line.
+  static bool MbFaultRipMarkEnabled() {
+    static const bool Enabled = [] {
+      const char* Env = getenv("MADEIRA_FEX_MB_FAULT_RIP");
+      return !(Env && Env[0] == '0' && Env[1] == '\0');
+    }();
+    return Enabled;
+  }
+
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
       if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
@@ -282,6 +294,13 @@ public:
       // for every global it reads or writes. Idea from MetalSharp Wine's FEX patch 0036 (read only,
       // not copied). MADEIRA_FEX_MOFFS_MARK=0 restores the old behaviour.
       if ((TableInfo->Flags & X86Tables::InstFlags::FLAGS_MEM_OFFSET) && MoffsMarkerEnabled()) {
+        return true;
+      }
+
+      // MADEIRA multiblock-fault-rip: PUSHF (9C) stores to [rsp-8] but has no operand and, unlike PUSH, POP,
+      // PUSH FS and the others with an implicit stack access, no FLAGS_DEBUG_MEM_ACCESS, so it got no marker:
+      // a stack fault on it was reported at, and resumed from, the previous marked instruction.
+      if (TableInfo == &X86Tables::BaseOps[0x9C] && MbFaultRipMarkEnabled()) {
         return true;
       }
     }
@@ -357,6 +376,9 @@ public:
   }
   ForceTSOMode GetForceTSO() const {
     return ForceTSO;
+  }
+  void ResetMetadataLoadOrder(bool InMetadataBlock) {
+    MetadataPlainLoadPending = InMetadataBlock;
   }
 
   void SetDumpIR(bool DumpIR) {
@@ -491,6 +513,9 @@ public:
 #endif
   void BSFOp(OpcodeArgs);
   void BSROp(OpcodeArgs);
+  // MADEIRA fex-repne-bsf-bsr: F2 (REPNE) BSF/BSR, see OpcodeDispatcher.cpp.
+  void BSFRepNEOp(OpcodeArgs);
+  void BSRRepNEOp(OpcodeArgs);
   void CMPXCHGOp(OpcodeArgs);
   void CMPXCHGPairOp(OpcodeArgs);
   void MULOp(OpcodeArgs);
@@ -737,6 +762,19 @@ public:
   void VZEROOp(OpcodeArgs);
 
   // X87 Ops
+  // madeira [x87-flags] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0006 (MIT)
+  // env MADEIRA_FEX_X87_FLAGS = 0 turns it off; on by default. With it on, the x87 exception flags DE..ES (FSW bits
+  // 1-7) survive FLDENV/FRSTOR/FXRSTOR and FNSTSW/FSTENV/FSAVE/FXSAVE, and FNCLEX/FNINIT clear them; before, only IE did.
+  // Affects code generation: read once per process.
+  static bool MadeiraX87Flags() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_X87_FLAGS");
+      const bool V = !(E && E[0] == '0' && E[1] == '\0');
+      LogMan::Msg::EFmt("[x87-flags] rev=x87-flags-1 {}", V ? "on" : "off (MADEIRA_FEX_X87_FLAGS=0)");
+      return V;
+    }();
+    return On;
+  }
   Ref ReconstructFSW_Helper(Ref T = nullptr);
   // Returns new x87 stack top from FSW.
   Ref ReconstructX87StateFromFSW_Helper(Ref FSW);
@@ -865,6 +903,8 @@ public:
   void UMonitorOrCLRSSBSY(OpcodeArgs);
   void UMWaitOp(OpcodeArgs);
   void CLZeroOp(OpcodeArgs);
+  void MonitorXOp(OpcodeArgs);
+  void MWaitXOp(OpcodeArgs);
   void RDTSCPOp(OpcodeArgs);
   void RDPIDOp(OpcodeArgs);
 
@@ -1262,7 +1302,10 @@ public:
       const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
       const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
 
-      Mask &= (GPRMask | FPRMask);
+      // fex-flush-direction: DF too, so a fault handler that rebuilds the guest state in the middle of a block sees it
+      const uint64_t DFMask = MadeiraFlushDirection() ? 1ull << DFIndex : 0;
+
+      Mask &= (GPRMask | FPRMask | DFMask);
       Bits &= Mask;
     }
 
@@ -1419,6 +1462,7 @@ private:
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};
   ForceTSOMode ForceTSO {ForceTSOMode::NoOverride};
+  bool MetadataPlainLoadPending {false};
   // Used during new op bringup
   bool ShouldDump {false};
 
@@ -1950,6 +1994,40 @@ private:
 
   void ZeroPF_AF();
 
+  // madeira [intel-flags] (env MADEIRA_FEX_INTEL_FLAGS = 1 turns it on; off by default).
+  // Ported, with credit, from BOR1NG's (Avery Felts, https://github.com/aaf2tbz) MetalSharp-Wine FEX patch 0031
+  // "FEXCore: Match x86 results for flags left undefined by the ISA", https://github.com/metalsharp/MetalSharp-Wine
+  // (AGPL-3.0; a build carrying this must post its source). Where x86 leaves a flag undefined, Intel hardware and
+  // Rosetta 2 still leave it in a fixed state, and protected code that hashes pushfq results depends on that.
+  // Read once per process.
+  static bool MadeiraIntelFlags() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_INTEL_FLAGS");
+      return E && E[0] == '1' && E[1] == '\0';
+    }();
+    return On;
+  }
+
+  // [intel-flags] AF where x86 leaves it undefined: cleared, as on Intel hardware. AF reads as AF[4] ^ PF[4],
+  // so copying PF's raw value zeroes it. Call after PF is set. With the switch off: undefined, as before.
+  void ZeroAF() {
+    if (MadeiraIntelFlags()) {
+      SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(GetRFLAG(FEXCore::X86State::RFLAG_PF_RAW_LOC));
+    } else {
+      InvalidateAF();
+    }
+  }
+
+  // [intel-flags] PF and AF where x86 leaves them undefined: PF of Value and a clear AF, as on Intel hardware.
+  void UndefPF_ZeroAF(Ref Value) {
+    if (MadeiraIntelFlags()) {
+      CalculatePF(Value);
+      ZeroAF();
+    } else {
+      InvalidatePF_AF();
+    }
+  }
+
   void InvalidateAF() {
     _InvalidateFlags((1u << X86State::RFLAG_AF_RAW_LOC));
     InvalidateReg(Core::CPUState::AF_AS_GREG);
@@ -2225,8 +2303,29 @@ private:
     StoreContext(Reg + (FPR ? FPR0Index : GPR0Index), Value);
   }
 
+  // madeira [df-ctx] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0004 (MIT)
+  // env MADEIRA_EC_DF_CTX = 0 turns it off (here and in xtajit64/ntdll, where it is logged); on by default.
+  // Affects code generation: read once per process.
+  static bool MadeiraDfCtx() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_EC_DF_CTX");
+      return !(E && E[0] == '0' && E[1] == '\0');
+    }();
+    return On;
+  }
+
   void StoreDF(Ref Value) {
+    if (!MadeiraDfCtx()) {
+      StoreContext(DFIndex, Value);
+      return;
+    }
+    // madeira [df-ctx]: write DF through immediately. Cached context values are only flushed at block exits, so a
+    // fault later in the block (e.g. std; movs to a bad address) would otherwise see, report in its exception
+    // context and resume with a stale direction flag. STD/CLD/POPF are rare, the store is cheap. Still cached for
+    // the LoadDF()s that follow, but not left Written, so FlushRegisterCache doesn't store it again.
+    _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
     StoreContext(DFIndex, Value);
+    RegCache.Written &= ~(1ull << DFIndex);
   }
 
   Ref GetRFLAG(unsigned BitOffset, bool Invert = false) {
@@ -2375,8 +2474,27 @@ private:
 
     auto OldPF = GetRFLAG(X86State::RFLAG_PF_RAW_LOC);
 
+    if (!MadeiraIntelFlags()) {
+      HandleNZCV_RMW();
+      CalculatePF(_ShiftFlags(OpSizeFromSrc(Op), Result, Dest, Shift, Src, OldPF, CFInverted));
+      StoreResultGPR(Op, Result);
+      return;
+    }
+
+    // madeira [intel-flags] (BOR1NG, MetalSharp FEX 0031): AF is cleared as on Intel unless the masked count is
+    // zero, which leaves every flag alone. Without a compare, as NZCV is live: bit 4 of (count + 63) >> 2 is set
+    // exactly when count (<= 63) is nonzero, and AF reads as AF[4] ^ PF[4], so AF = OldAF ^ ((OldAF ^ NewPF) & that).
+    auto OldAF = GetRFLAG(X86State::RFLAG_AF_RAW_LOC);
     HandleNZCV_RMW();
-    CalculatePF(_ShiftFlags(OpSizeFromSrc(Op), Result, Dest, Shift, Src, OldPF, CFInverted));
+    auto NewPF = _ShiftFlags(OpSizeFromSrc(Op), Result, Dest, Shift, Src, OldPF, CFInverted);
+    CalculatePF(NewPF);
+    {
+      const auto Size = OpSizeFromSrc(Op);
+      auto Count = _And(OpSize::i32Bit, Src, Constant(Size == OpSize::i64Bit ? 0x3f : 0x1f));
+      auto NonZero4 = _And(OpSize::i32Bit, _Lshr(OpSize::i32Bit, Add(OpSize::i32Bit, Count, 63), Constant(2)), Constant(0x10));
+      auto Diff = _Xor(OpSize::i64Bit, OldAF, NewPF);
+      SetRFLAG<X86State::RFLAG_AF_RAW_LOC>(_Xor(OpSize::i64Bit, OldAF, _And(OpSize::i64Bit, Diff, NonZero4)));
+    }
     StoreResultGPR(Op, Result);
   }
 
@@ -2628,7 +2746,26 @@ private:
     Ref D = _And(OpSize::i64Bit, S, Constant(IosXl.Delta));
     return Add(OpSize::i64Bit, EA, D);
   }
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+  // madeira [kuser-rebase]: a load from a constant address inside KUSER_SHARED_DATA (0x7ffe0000) goes to
+  // the page's real, relocated address. Definition and credit in OpcodeDispatcher.cpp.
+  void IosKuserRebase(AddressMode& A, IR::OpSize Size);
+#endif
   IROp_IRHeader* CurrentHeader {};
+
+  // x86 keeps loads in program order: a metadata-forced TSO load must not let earlier plain loads complete after it.
+  // madeira [vmeta-load-fence]: off unless the ARM64EC frontend turns it on (env MADEIRA_EC_VMETA_LOAD_FENCE=1).
+  void OrderMetadataLoad(bool AtomicTSO) {
+    if (!FEX_MadeiraVmetaLoadFence) {
+      return;
+    }
+    if (!AtomicTSO) {
+      MetadataPlainLoadPending |= ForceTSO == ForceTSOMode::ForceDisabled;
+    } else if (ForceTSO == ForceTSOMode::ForceEnabled && MetadataPlainLoadPending) {
+      _Fence(FenceType::Load);
+      MetadataPlainLoadPending = false;
+    }
+  }
 
   [[nodiscard]]
   bool IsTSOEnabled(RegClass Class) const {
@@ -2659,6 +2796,7 @@ private:
   }
 
   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, Ref ssa0, OpSize Align = OpSize::i8Bit) {
+    OrderMetadataLoad(IsTSOEnabled(Class));
     ssa0 = IosXlate(ssa0);
     if (IsTSOEnabled(Class)) {
       return _LoadMemTSO(Class, Size, ssa0, Invalid(), Align, MemOffsetType::SXTX, 1);
@@ -2675,6 +2813,7 @@ private:
 
   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+    OrderMetadataLoad(AtomicTSO);
     if (IosXl.On) {   // ml1057: the window test needs the EFFECTIVE address, so materialise it
       Ref EA = IosXlate(LoadEffectiveAddress(this, A, GetGPROpSize(), true));
       return AtomicTSO ? _LoadMemTSO(Class, Size, EA, Invalid(), Align, MemOffsetType::SXTX, 1)
@@ -2725,6 +2864,7 @@ private:
 
     // Use ldp if possible, otherwise fallback on two loads.
     if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+      OrderMetadataLoad(false);
       const auto B = SelectPairAddressMode(A, Size);
       return LoadMemPair(Class, Size, B.Base, B.Offset);
     }
@@ -2781,6 +2921,52 @@ private:
   }
   void _StoreMemPairFPRAutoTSO(OpSize Size, const AddressMode& A, Ref Value1, Ref Value2, OpSize Align = OpSize::i8Bit) {
     return _StoreMemPairAutoTSO(RegClass::FPR, Size, A, Value1, Value2, Align);
+  }
+
+  // madeira [pop-rsp-fault] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0003 (MIT)
+  // env MADEIRA_FEX_POP_RSP_FAULT = 0 turns it off; on by default. Affects code generation: read once per process.
+  static bool MadeiraPopRspFault() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_POP_RSP_FAULT");
+      const bool V = !(E && E[0] == '0' && E[1] == '\0');
+      LogMan::Msg::EFmt("[pop-rsp-fault] rev=pop-rsp-fault-1 {}", V ? "on" : "off (MADEIRA_FEX_POP_RSP_FAULT=0)");
+      return V;
+    }();
+    return On;
+  }
+
+  // fex-flush-direction (from FEX-Emu/FEX PR 6250, Utkarsh Dalal, https://github.com/FEX-Emu/FEX/pull/6250, MIT; also
+  // GameNative/FEX PR 21; Madeira: opt-in). The flush before each instruction left the direction flag in the register
+  // cache until the end of the block. The inline self-modifying-code handler rebuilds the guest state from the context,
+  // so a STD earlier in the block was lost and a backward REP STOS into its own code page ran forwards.
+  // env MADEIRA_FEX_FLUSH_DIRECTION = 1 turns it on. Affects code generation: read once per process.
+  static bool MadeiraFlushDirection() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_FLUSH_DIRECTION");
+      const bool V = E && E[0] == '1' && E[1] == '\0';
+      if (V) {
+        LogMan::Msg::EFmt("[flush-direction] on (MADEIRA_FEX_FLUSH_DIRECTION=1)");
+      }
+      return V;
+    }();
+    return On;
+  }
+
+  // fex-store-before-flags (from DroidDeck tools/fex/patches 0060 and 0061, maxjivi05,
+  // https://github.com/Droid-Deck/DroidDeck/pull/4700; FEX code, MIT; Madeira: opt-in).
+  // ADC, SBB, RCL and RCR to memory set their own carry before the store. When the store faults on a page with
+  // translated code, the handler runs the instruction again, and it then used its own carry output as input.
+  // env MADEIRA_FEX_STORE_BEFORE_FLAGS = 1: store first, then the flags. Affects code generation: read once per process.
+  static bool MadeiraStoreBeforeFlags() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_STORE_BEFORE_FLAGS");
+      const bool V = E && E[0] == '1' && E[1] == '\0';
+      if (V) {
+        LogMan::Msg::EFmt("[store-before-flags] on (MADEIRA_FEX_STORE_BEFORE_FLAGS=1)");
+      }
+      return V;
+    }();
+    return On;
   }
 
   Ref Pop(IR::OpSize Size, Ref SP_RMW) {

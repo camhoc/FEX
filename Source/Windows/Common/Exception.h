@@ -10,7 +10,25 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 
+#include <optional>
+
 namespace FEX::Windows {
+// madeira [exec-track]: ported from armada-os/armada packages/armada-proton/patches/FEX/0001 (GPL-2.0-or-later), see
+// pending-prs/bo3-fex-exec-track/README.md for credit and licence.
+// If `Fault` is a refused instruction fetch, returns the address of the first byte that couldn't be fetched.
+static inline std::optional<uint64_t>
+GetFetchFaultAddress(const FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault, uint64_t Rip) {
+  if (!Fault.FaultToTopAndGeneratedException || Fault.Signal != FEXCore::Core::FAULT_SIGSEGV ||
+      Fault.TrapNo != FEXCore::X86State::X86_TRAPNO_PF) {
+    return std::nullopt;
+  }
+  // An instruction with all of its bytes fetched was rejected for being too long.
+  if (Fault.FaultAddress - Rip >= 15) {
+    return std::nullopt;
+  }
+  return Fault.FaultAddress;
+}
+
 template<typename TReg>
 static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {

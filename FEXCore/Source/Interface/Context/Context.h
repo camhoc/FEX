@@ -14,6 +14,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
@@ -245,6 +246,11 @@ public:
 
   void MarkMonoDetected() override {
     MonoDetected = true;
+  }
+
+  // madeira [unity-player]: set by the Windows frontend when UnityPlayer.dll maps and MADEIRA_FEX_UNITY_PLAYER=1.
+  void MarkUnityPlayerDetected() override {
+    UnityPlayerDetected = true;
   }
 
   void MarkMonoBackpatcherBlock(uint64_t BlockEntry) override;
@@ -514,6 +520,12 @@ public:
     return Config.MonoHacks && MonoDetected;
   }
 
+  // madeira [unity-player]: the Unity job-queue ring buffer lives in UnityPlayer.dll, which IL2CPP games load
+  // without any mono DLL. Only the forced-TSO ring buffer offsets use this; the mono SMC hacks stay mono-only.
+  bool IsUnityRingbufferHackActive() const {
+    return AreMonoHacksActive() || UnityPlayerDetected;
+  }
+
   bool RequiresRelocatableConstants() const;
 
 protected:
@@ -560,9 +572,11 @@ private:
   fextl::set<uint64_t> ForceTSOInstructions;
 
   bool MonoDetected = false;
+  bool UnityPlayerDetected = false; // madeira [unity-player]
   std::atomic<uint64_t> MonoBackpatcherBlock;
 
   std::mutex CodeBufferListLock;
-  fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+  // List (never vector) with splice outside lock so OnCodeBufferAllocated/invalidation never call rpmalloc under CodeBufferListLock.
+  fextl::list<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
 };
 } // namespace FEXCore::Context

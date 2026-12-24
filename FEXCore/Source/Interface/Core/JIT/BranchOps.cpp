@@ -18,6 +18,8 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <cstdlib>
+
 namespace FEXCore::CPU {
 
 DEF_OP(CallbackReturn) {
@@ -377,7 +379,15 @@ DEF_OP(ExitFunction) {
 
       // Note: sub+cbnz used over cmp+br to preserve flags.
       sub(TMP1, TMP1, RipReg.X());
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      if (IosL1NullGuardEnabled()) {
+        // MADEIRA [l1-null-guard]: an entry whose host code is 0 is empty and must not be taken (RIP 0).
+        ARMEmitter::ForwardLabel L1NullMiss;
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &L1NullMiss);
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+        (void)Bind(&L1NullMiss);
+      } else {
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      }
     } else {
       /* MADEIRA (125hz, ml920): set-associative probe (LookupCache::L1_WAYS). The set pointer is kept
        * in TMP3, which is emitter scratch and dead at a block exit. A way-0 hit costs the same as the
@@ -390,7 +400,16 @@ DEF_OP(ExitFunction) {
       for (size_t Way = 0; Way < LookupCache::L1_WAYS; ++Way) {
         ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP3, Way * sizeof(LookupCache::LookupCacheEntry));
         sub(TMP1, TMP1, RipReg.X());
-        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+        if (IosL1NullGuardEnabled()) {
+          // MADEIRA [l1-null-guard]: an entry whose host code is 0 is empty and must not be taken (RIP 0).
+          // TMP2 is only read again on a hit (SkipFullLookup) or overwritten below, so a miss here is harmless.
+          ARMEmitter::ForwardLabel L1NullMiss;
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &L1NullMiss);
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+          (void)Bind(&L1NullMiss);
+        } else {
+          (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+        }
       }
     }
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
@@ -501,8 +520,27 @@ DEF_OP(CondJump) {
   PendingTargetLabel = JumpTarget(Op->FalseBlock);
 }
 
+// MADEIRA fex-jit-exit-stack-reset: the Syscall and ThreadRemoveCodeEntry ops jump out of the block
+// and never come back, but left the block's spill slots on the host stack, so every such exit leaked
+// that much stack (ThreadRemoveCodeEntry is the exit taken by self-modifying code). Taken from FEX-Emu
+// PR #6121, commit dbbda7b2b (Ryan Houdek, MIT). Upstream's third hunk (the CPUID op) is not taken:
+// on our base CPUID still returns into the block. The switch is ours.
+// OFF by default: MADEIRA_FEX_JIT_EXIT_STACK_RESET=1 turns it on. Read once, at the first translation.
+static bool MadeiraJitExitStackReset() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_JIT_EXIT_STACK_RESET");
+    return Env && Env[0] == '1' && Env[1] == '\0';
+  }();
+  return Enabled;
+}
+
 DEF_OP(Syscall) {
   SpillStaticRegs(TMP1);
+
+  // Not coming back.
+  if (MadeiraJitExitStackReset()) {
+    ResetStack();
+  }
 
   // Jump to the syscall dispatch handler. We won't return after this.
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
@@ -596,6 +634,11 @@ DEF_OP(ThreadRemoveCodeEntry) {
   auto Op = IROp->C<IR::IROp_ThreadRemoveCodeEntry>();
 
   SpillStaticRegs(TMP1);
+
+  // Not coming back.
+  if (MadeiraJitExitStackReset()) {
+    ResetStack();
+  }
 
   // Store the new RIP to go to.
   str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));

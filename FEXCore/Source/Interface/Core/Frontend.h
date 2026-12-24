@@ -124,6 +124,12 @@ private:
   // Size: Returns Size if able to decode all bytes.
   // Negative: Number of bytes that failed to decode.
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+  void SetNonExecutable(uint8_t Offset) {
+    if (!HitNonExecutableRange) {
+      HitNonExecutableRange = true;
+      NonExecutableOffset = Offset;
+    }
+  }
 
   uint8_t ReadByte();
   std::optional<uint8_t> PeekByte(uint8_t Offset);
@@ -178,6 +184,8 @@ private:
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
   bool HitNonExecutableRange {};
+  // Offset of the first inaccessible byte from the start of the instruction, if `HitNonExecutableRange`.
+  uint8_t NonExecutableOffset {};
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};
 

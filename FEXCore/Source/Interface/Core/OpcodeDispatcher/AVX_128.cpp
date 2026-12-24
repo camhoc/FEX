@@ -40,7 +40,10 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_LoadSource_WithOpSize(
       LOGMAN_THROW_A_FMT(!IsVSIB, "VSIB uses LoadVSIB instead");
     }
 
-    const AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
+    AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+    IosKuserRebase(A, NeedsHigh ? OpSize::i256Bit : OpSize::i128Bit); // [kuser-rebase]
+#endif
     if (NeedsHigh) {
       return _LoadMemPairFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
     } else {

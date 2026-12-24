@@ -29,6 +29,8 @@ $end_info$
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdlib>
+#include <atomic> // madeira [kuser-rebase]
 
 namespace FEXCore::IR {
 
@@ -252,6 +254,12 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
     Before = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   }
 
+  // fex-store-before-flags: the result reaches memory before the instruction's own carry replaces its input
+  const bool StoresBeforeFlags = MadeiraStoreBeforeFlags() && !DestRAX && !Op->Dest.IsGPR() && !DestIsLockedMem(Op);
+  if (StoresBeforeFlags) {
+    StoreResultGPR(Op, Add(OpSize, Before, IncrementByCarry(OpSize, Src)));
+  }
+
   Ref Result;
   if (!DestIsLockedMem(Op) && Op->Src[SrcIndex].IsLiteral() && Op->Src[SrcIndex].Literal() == 0 && Size >= OpSize::i32Bit) {
     HandleNZCV_RMW();
@@ -266,7 +274,7 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
 
   if (DestRAX) {
     StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Result, OpSizeFromDst(Op));
-  } else if (!DestIsLockedMem(Op)) {
+  } else if (!DestIsLockedMem(Op) && !StoresBeforeFlags) {
     StoreResultGPR(Op, Result);
   }
 }
@@ -293,11 +301,17 @@ void OpDispatchBuilder::SBBOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
     Before = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   }
 
+  // fex-store-before-flags: as in ADCOp
+  const bool StoresBeforeFlags = MadeiraStoreBeforeFlags() && !DestRAX && !Op->Dest.IsGPR() && !DestIsLockedMem(Op);
+  if (StoresBeforeFlags) {
+    StoreResultGPR(Op, Sub(OpSize, Before, IncrementByCarry(OpSize, Src)));
+  }
+
   Result = CalculateFlags_SBB(Size, Before, Src);
 
   if (DestRAX) {
     StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Result, OpSizeFromDst(Op));
-  } else if (!DestIsLockedMem(Op)) {
+  } else if (!DestIsLockedMem(Op) && !StoresBeforeFlags) {
     StoreResultGPR(Op, Result);
   }
 }
@@ -403,6 +417,46 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
 }
 
 void OpDispatchBuilder::POPOp(OpcodeArgs) {
+  // madeira [pop-rsp-fault] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0003 (MIT)
+  // x86 leaves RSP unchanged when the store of POP r/m faults. Pop() commits the new RSP first (through _Pop's RMW
+  // stack pointer operand, which is the guest RSP register itself), so a handler that skips the faulting
+  // instruction resumed with RSP off by the operand size. MADEIRA_FEX_POP_RSP_FAULT=0: the old single path.
+  if (MadeiraPopRspFault()) {
+    const auto& Dest = Op->Dest;
+    // The Relocation operand types share their Data layout with the plain ones.
+    const bool DestIndirect = Dest.IsGPRIndirect() || Dest.IsGPRIndirectRelocation();
+    const bool DestSIB = Dest.IsSIB() || Dest.IsSIBRelocation();
+    const bool DestUsesRSP = (DestIndirect && Dest.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
+                             (DestSIB && (Dest.Data.SIB.Base == X86State::REG_RSP || Dest.Data.SIB.Index == X86State::REG_RSP));
+
+    if (!Dest.IsGPR() && !DestUsesRSP) {
+      // Memory destination: if the store faults the instruction must not have completed, so only commit the new
+      // RSP once the store is done (pop (%rax) with a bad rax must preserve RSP). Not using _Pop: the new RSP is
+      // computed after the store so the register allocator can't write it to RSP early.
+      const auto Size = OpSizeFromSrc(Op);
+      Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+      Ref Value = _LoadMemGPRAutoTSO(Size, OldSP, Size);
+      StoreResultGPR(Op, Value);
+      StoreGPRRegister(X86State::REG_RSP, Add(GetGPROpSize(), OldSP, IR::OpSizeToSize(Size)));
+      return;
+    }
+    if (!Dest.IsGPR() && MadeiraStoreBeforeFlags()) {
+      // fex-store-before-flags: the same for a destination based on RSP (it can't be the index), whose address uses
+      // the incremented RSP: add the increment to the address and commit RSP after the store.
+      const auto Size = OpSizeFromSrc(Op);
+      const auto GPRSize = GetGPROpSize();
+      const auto Increment = IR::OpSizeToSize(Size);
+      Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+      Ref Value = _LoadMemGPRAutoTSO(Size, OldSP, Size);
+      AddressMode Address = DecodeAddress(Op, Dest, MemoryAccessType::DEFAULT, false);
+      Address.Base = Add(GPRSize, Address.Base, Increment);
+      _StoreMemGPRAutoTSO(Size, Address, Value, Size);
+      StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, OldSP, Increment));
+      return;
+    }
+    // Register destination can't fault; an RSP-relative destination address is computed with the incremented
+    // RSP, so update it first (below).
+  }
   Ref Value = Pop(OpSizeFromSrc(Op));
   StoreResultGPR(Op, Value);
 }
@@ -1031,7 +1085,7 @@ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
     CalculatePF(_AndWithFlags(Size, Dest, Src));
   }
 
-  InvalidateAF();
+  ZeroAF(); // madeira [intel-flags]
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
 }
 
@@ -1778,7 +1832,7 @@ void OpDispatchBuilder::BEXTRBMIOp(OpcodeArgs) {
   // ZF is set properly. CF and OF are defined as being set to zero. SF, PF, and
   // AF are undefined.
   SetNZ_ZeroCV(GetOpSize(Dest), Dest);
-  InvalidatePF_AF();
+  UndefPF_ZeroAF(Dest); // madeira [intel-flags]
 
   AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -1800,7 +1854,7 @@ void OpDispatchBuilder::BLSIBMIOp(OpcodeArgs) {
   //
   // ZF/SF/OF set as usual.
   SetNZ_ZeroCV(Size, Result);
-  InvalidatePF_AF();
+  UndefPF_ZeroAF(Result); // madeira [intel-flags]
   SetCFInverted(GetRFLAG(X86State::RFLAG_ZF_RAW_LOC));
 
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
@@ -1815,7 +1869,7 @@ void OpDispatchBuilder::BLSMSKBMIOp(OpcodeArgs) {
   auto Result = _Xor(Size, Sub(Size, Src, 1), Src);
 
   StoreResultGPR(Op, Result);
-  InvalidatePF_AF();
+  UndefPF_ZeroAF(Result); // madeira [intel-flags]
 
   // CF set according to the Src
   auto CFInv = To01(Size, Src);
@@ -1842,7 +1896,7 @@ void OpDispatchBuilder::BLSRBMIOp(OpcodeArgs) {
 
   SetNZ_ZeroCV(Size, Result);
   SetCFInverted(CFInv);
-  InvalidatePF_AF();
+  UndefPF_ZeroAF(Result); // madeira [intel-flags]
 
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -1901,7 +1955,7 @@ void OpDispatchBuilder::BZHI(OpcodeArgs) {
 
   auto CFInv = _NZCVSelect01(CondClass::EQ);
 
-  InvalidatePF_AF();
+  UndefPF_ZeroAF(Result); // madeira [intel-flags]
   SetNZ_ZeroCV(Size, Result);
   SetCFInverted(CFInv);
 
@@ -2042,7 +2096,10 @@ void OpDispatchBuilder::RCROp1Bit(OpcodeArgs) {
   Ref Res;
 
   // Our new CF will be bit 0 of the source. Set upfront to avoid a move.
-  SetCFDirect(Dest, 0, true);
+  const bool StoresToGPR = Op->Dest.IsGPR() || !MadeiraStoreBeforeFlags(); // fex-store-before-flags
+  if (StoresToGPR) {
+    SetCFDirect(Dest, 0, true);
+  }
 
   uint32_t Shift = 1;
 
@@ -2059,6 +2116,10 @@ void OpDispatchBuilder::RCROp1Bit(OpcodeArgs) {
 
   StoreResultGPR(Op, Res);
 
+  if (!StoresToGPR) {
+    SetCFDirect(Dest, 0, true);
+  }
+
   // OF is the top two MSBs XOR'd together
   // Only when Shift == 1, it is undefined otherwise
   SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_XorShift(OpSize::i64Bit, Res, Res, ShiftType::LSR, 1), Size - 2, true);
@@ -2072,14 +2133,21 @@ void OpDispatchBuilder::RCROp8x1Bit(OpcodeArgs) {
   const auto SizeBit = GetSrcBitSize(Op);
   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
-  // Our new CF will be bit (Shift - 1) of the source
-  SetCFDirect(Dest, 0, true);
+  const bool FlagsFirst = !MadeiraStoreBeforeFlags(); // fex-store-before-flags
+  if (FlagsFirst) {
+    // Our new CF will be bit (Shift - 1) of the source
+    SetCFDirect(Dest, 0, true);
+  }
 
   // Rotate and insert CF in the upper bit
   Ref Res = _Bfe(OpSize::i32Bit, 7, 1, Dest);
   Res = _Bfi(OpSize::i32Bit, 1, 7, Res, CF);
 
   StoreResultGPR(Op, Res);
+
+  if (!FlagsFirst) {
+    SetCFDirect(Dest, 0, true);
+  }
 
   // OF is the top two MSBs XOR'd together
   SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_XorShift(OpSize::i32Bit, Res, Res, ShiftType::LSR, 1), SizeBit - 2, true);
@@ -2121,10 +2189,18 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
       }
 
       // Our new CF will be bit (Shift - 1) of the source.
-      SetCFDirect(Dest, Const - 1, true);
+      const bool StoresToGPR = Op->Dest.IsGPR() || !MadeiraStoreBeforeFlags(); // fex-store-before-flags
+      if (StoresToGPR) {
+        SetCFDirect(Dest, Const - 1, true);
+      }
 
       // Since shift != 0 we can inject the CF
       Res = _Orlshl(OpSize, Res, CF, Size - Const);
+
+      if (!StoresToGPR) {
+        StoreResultGPR(Op, Res);
+        SetCFDirect(Dest, Const - 1, true);
+      }
 
       // OF is the top two MSBs XOR'd together
       // Only when Shift == 1, it is undefined otherwise
@@ -2133,7 +2209,9 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
         SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, Size - 2, true);
       }
 
-      StoreResultGPR(Op, Res);
+      if (StoresToGPR) {
+        StoreResultGPR(Op, Res);
+      }
       return;
     }
   }
@@ -2167,17 +2245,27 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
       // Our new CF will be bit (Shift - 1) of the source. this is hoisted up to
       // avoid the need to copy the source. Again, the Lshr absorbs the masking.
       auto NewCF = _Lshr(OpSize, Dest, Sub(OpSize, Src, 1));
-      SetCFDirect(NewCF, 0, true);
+      const bool StoresToGPR = Op->Dest.IsGPR() || !MadeiraStoreBeforeFlags(); // fex-store-before-flags
+      if (StoresToGPR) {
+        SetCFDirect(NewCF, 0, true);
+      }
 
       // Since shift != 0 we can inject the CF
       Res = _Or(OpSize, Res, _Lshl(OpSize, CF, NegSrc));
+
+      if (!StoresToGPR) {
+        StoreResultGPR(Op, Res);
+        SetCFDirect(NewCF, 0, true);
+      }
 
       // OF is the top two MSBs XOR'd together
       // Only when Shift == 1, it is undefined otherwise
       auto Xor = _XorShift(OpSize, Res, Res, ShiftType::LSR, 1);
       SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, Size - 2, true);
 
-      StoreResultGPR(Op, Res);
+      if (StoresToGPR) {
+        StoreResultGPR(Op, Res);
+      }
     },
     OpSizeFromSrc(Op) == OpSize::i32Bit ? std::make_optional(&OpDispatchBuilder::ZeroShiftResult) : std::nullopt);
 }
@@ -2304,6 +2392,11 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
   // TODO: Use `adc Res, xzr, Dest, lsl 1` to save an instruction
   Ref Res = _Orlshl(OpSize, CF, Dest, 1);
 
+  const bool StoreFirst = MadeiraStoreBeforeFlags(); // fex-store-before-flags
+  if (StoreFirst) {
+    StoreResultGPR(Op, Res);
+  }
+
   // Our new CF will be the top bit of the source
   SetCFDirect(Dest, Size - 1, true);
 
@@ -2311,7 +2404,9 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
   // Top two MSBs is CF and top bit of result
   SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_Xor(OpSize, Res, Dest), Size - 1, true);
 
-  StoreResultGPR(Op, Res);
+  if (!StoreFirst) {
+    StoreResultGPR(Op, Res);
+  }
 }
 
 void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
@@ -2350,10 +2445,18 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
       }
 
       // Our new CF will be bit (Shift - 1) of the source
-      SetCFDirect(Dest, Size - Const, true);
+      const bool StoresToGPR = Op->Dest.IsGPR() || !MadeiraStoreBeforeFlags(); // fex-store-before-flags
+      if (StoresToGPR) {
+        SetCFDirect(Dest, Size - Const, true);
+      }
 
       // Since Shift != 0 we can inject the CF
       Res = _Orlshl(OpSize, Res, CF, Const - 1);
+
+      if (!StoresToGPR) {
+        StoreResultGPR(Op, Res);
+        SetCFDirect(Dest, Size - Const, true);
+      }
 
       // OF is the top two MSBs XOR'd together
       // Only when Shift == 1, it is undefined otherwise
@@ -2362,7 +2465,9 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
         SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
       }
 
-      StoreResultGPR(Op, Res);
+      if (StoresToGPR) {
+        StoreResultGPR(Op, Res);
+      }
       return;
     }
   }
@@ -2390,12 +2495,20 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
 
       // Our new CF will be bit (Shift - 1) of the source
       auto NewCF = _Lshr(OpSize, Dest, NegSrc);
-      SetCFDirect(NewCF, 0, true);
+      const bool StoreFirst = MadeiraStoreBeforeFlags(); // fex-store-before-flags
+      if (!StoreFirst) {
+        SetCFDirect(NewCF, 0, true);
+      }
 
       // Since Shift != 0 we can inject the CF. Shift absorbs the masking.
       Ref CFShl = Sub(OpSize, Src, 1);
       auto TmpCF = _Lshl(OpSize, CF, CFShl);
       Res = _Or(OpSize, Res, TmpCF);
+
+      if (StoreFirst) {
+        StoreResultGPR(Op, Res);
+        SetCFDirect(NewCF, 0, true);
+      }
 
       // OF is the top two MSBs XOR'd together
       // Only when Shift == 1, it is undefined otherwise
@@ -2405,7 +2518,9 @@ void OpDispatchBuilder::RCLOp(OpcodeArgs, bool UseRCX) {
       auto NewOF = _XorShift(OpSize, Res, NewCF, ShiftType::LSL, Size - 1);
       SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(NewOF, Size - 1, true);
 
-      StoreResultGPR(Op, Res);
+      if (!StoreFirst) {
+        StoreResultGPR(Op, Res);
+      }
     },
     OpSizeFromSrc(Op) == OpSize::i32Bit ? std::make_optional(&OpDispatchBuilder::ZeroShiftResult) : std::nullopt);
 }
@@ -3981,6 +4096,34 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
                 X86State::RFLAG_PF_RAW_LOC, X86State::RFLAG_CF_RAW_LOC);
 }
 
+// MADEIRA fex-repne-bsf-bsr: an F2 (REPNE) prefix on BSF/BSR is ignored by real CPUs; SecuROM uses it
+// (FEX-Emu #6124, fix adapted from PR #6126, MIT). The decoder now accepts the form and these run plain
+// BSF/BSR. MADEIRA_FEX_REPNE_BSF=0 makes them raise the same illegal-instruction exception (InvalidOp) as the
+// old "not decodable" path did for the guest. Read once per process.
+static bool RepNEBitScanOn() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_REPNE_BSF");
+    return !(Env && Env[0] == '0' && Env[1] == '\0');
+  }();
+  return Enabled;
+}
+
+void OpDispatchBuilder::BSFRepNEOp(OpcodeArgs) {
+  if (!RepNEBitScanOn()) {
+    InvalidOp(Op);
+    return;
+  }
+  BSFOp(Op);
+}
+
+void OpDispatchBuilder::BSRRepNEOp(OpcodeArgs) {
+  if (!RepNEBitScanOn()) {
+    InvalidOp(Op);
+    return;
+  }
+  BSROp(Op);
+}
+
 void OpDispatchBuilder::BSFOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
   const auto DstSize = OpSizeFromDst(Op) == OpSize::i16Bit ? OpSize::i16Bit : GPRSize;
@@ -3993,6 +4136,12 @@ void OpDispatchBuilder::BSFOp(OpcodeArgs) {
   // OF, SF, AF, PF, CF all undefined
   // ZF is set to 1 if the source was zero
   SetZ_InvalidateNCV(OpSizeFromSrc(Op), Src);
+
+  // madeira [intel-flags]: Intel hardware and Rosetta 2 give the source's parity and a clear AF.
+  if (MadeiraIntelFlags()) {
+    CalculatePF(Src);
+    ZeroAF();
+  }
 
   // If Src was zero then the destination doesn't get modified.
   //
@@ -4018,6 +4167,12 @@ void OpDispatchBuilder::BSROp(OpcodeArgs) {
   // OF, SF, AF, PF, CF all undefined
   // ZF is set to 1 if the source was zero
   SetZ_InvalidateNCV(OpSizeFromSrc(Op), Src);
+
+  // madeira [intel-flags]: Intel hardware and Rosetta 2 give the source's parity and a clear AF.
+  if (MadeiraIntelFlags()) {
+    CalculatePF(Src);
+    ZeroAF();
+  }
 
   // If Src was zero then the destination doesn't get modified
   auto SelectOp = NZCVSelect(GPRSize, CondClass::EQ, Dest, Result);
@@ -4643,6 +4798,68 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
 }
 
 
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+}  // namespace FEXCore::IR
+extern "C" uint64_t IosSubfloorToReal(uint64_t Addr);  // ml951/ml954, Source/Windows/ARM64EC/IosJitAlias.cpp
+namespace FEXCore::IR {
+
+/* madeira [kuser-rebase] (env MADEIRA_FEX_KUSER_REBASE = 0 turns it off; on by default). rev=kuser-rebase-1.
+ *
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0001
+ * "Windows: Rebase constant loads from a relocated KUSER_SHARED_DATA at JIT time"
+ * (LGPL-2.1 for Wine parts, MIT for FEX parts).
+ *
+ * iOS's 4GB __PAGEZERO keeps KUSER_SHARED_DATA from its architectural address 0x7ffe0000. ntdll maps it
+ * high and registers guest [0x7ffe0000, +page) as a sub-floor window onto the real page (ml952), which
+ * ntdll pushes into FEX's window table (ml951). Until now every guest read of the constant address took a
+ * Mach exception and was emulated by [subfloor] ml956 (over 45,000 of them in an Overwatch run, mostly
+ * TickCount/InterruptTime). His change: "Rebase constant-address 64-bit guest loads from 0x7ffe0000 by
+ * that delta instead of taking a fault per access (1.7us -> 0.3ns per read)". The delta here is the one
+ * FEX already holds, IosSubfloorToReal(0x7ffe0000); his reads Wine's __wine_user_shared_data export.
+ *
+ * Scope, as his: loads only, 64-bit address size, no base, index or segment (moffs A0/A1 and SIB
+ * disp32 forms), the whole access inside the page. Ours, in addition, rebases only real loads (not LEA,
+ * which goes through the same DecodeAddress in his patch), and nothing while code is compiled for a
+ * cache that is kept across processes (the real address differs per run). Anything this misses (register
+ * bases, RIP-relative, 0x67 32-bit addressing, string ops, stores) still faults into ml956, unchanged.
+ * Affects code generation: the switch is read once per process. */
+static bool MadeiraKuserRebase() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_KUSER_REBASE");
+    const bool V = !(E && E[0] == '0' && E[1] == '\0');
+    LogMan::Msg::EFmt("[kuser-rebase] rev=kuser-rebase-1 {}", V ? "on" : "off (MADEIRA_FEX_KUSER_REBASE=0)");
+    return V;
+  }();
+  return On;
+}
+
+void OpDispatchBuilder::IosKuserRebase(AddressMode& A, IR::OpSize Size) {
+  constexpr uint64_t KuserGuest = 0x7ffe0000ULL;
+  constexpr uint64_t KuserSize = 0x1000;
+  if (A.Base || A.Index || A.Segment || A.AddrSize != OpSize::i64Bit) {
+    return;
+  }
+  const uint64_t Off = static_cast<uint64_t>(A.Offset) - KuserGuest;
+  const uint64_t Bytes = Size == OpSize::iInvalid ? 1 : IR::OpSizeToSize(Size);
+  if (Off >= KuserSize || Bytes > KuserSize - Off) {
+    return;
+  }
+  if (!MadeiraKuserRebase() || CTX->RequiresRelocatableConstants()) {
+    return;
+  }
+  const uint64_t Real = IosSubfloorToReal(KuserGuest);
+  if (Real == KuserGuest) {
+    return; // no window registered yet: ml956 serves the access as before
+  }
+  static std::atomic<uint32_t> Said {0};
+  if (Said.fetch_add(1, std::memory_order_relaxed) < 4) {
+    LogMan::Msg::EFmt("[kuser-rebase] block {:#x}: {}-byte load of guest {:#x} -> real {:#x}", Entry, Bytes,
+                      static_cast<uint64_t>(A.Offset), Real + Off);
+  }
+  A.Offset = static_cast<int64_t>(Real + Off);
+}
+#endif
+
 Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
                                              IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
   auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage] = Options;
@@ -4680,6 +4897,9 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
 
   const bool ShouldLoad = (IsOperandMem(Operand, true) && LoadData) || ForceLoad;
   if (ShouldLoad) {
+#if defined(FEX_IOS_HOST) && defined(_WIN32)
+    IosKuserRebase(A, OpSize); // [kuser-rebase]: real loads only, never LEA's address
+#endif
     if (OpSize == OpSize::f80Bit) {
       Ref MemSrc = LoadEffectiveAddress(this, A, GetGPROpSize(), true);
       if (CTX->HostFeatures.SupportsSVE()) {
@@ -4857,6 +5077,7 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
   : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0}
   , CTX {ctx}
   , Thread {Thread} {
+  (void)MadeiraPopRspFault(); // madeira [pop-rsp-fault]: read the switch (and log it) at thread init, not at the first POP r/m
   if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
     SaveAVXStateFunc = &OpDispatchBuilder::SaveAVXState;
     RestoreAVXStateFunc = &OpDispatchBuilder::RestoreAVXState;
@@ -4866,6 +5087,7 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
     RestoreAVXStateFunc = &OpDispatchBuilder::AVX128_RestoreAVXState;
     DefaultAVXStateFunc = &OpDispatchBuilder::AVX128_DefaultAVXState;
   }
+  (void)MadeiraX87Flags(); // madeira [x87-flags]: read the switch (and log it) at thread init, not at the first x87 status op
 }
 
 void OpDispatchBuilder::ResetWorkingList() {
@@ -4907,8 +5129,13 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
     // encodable. This is optimal and works regardless of the opsize.
     auto Zero = LoadGPR(Op->Dest.Data.GPR.GPR);
     HandleNZ00Write();
-    InvalidateAF();
+    if (!MadeiraIntelFlags()) {
+      InvalidateAF();
+    }
     CalculatePF(SubWithFlags(OpSize::i32Bit, Zero, Zero));
+    if (MadeiraIntelFlags()) {
+      ZeroAF(); // madeira [intel-flags]: after PF
+    }
     CFInverted = true;
     FlushRegisterCache();
 
@@ -4992,7 +5219,7 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
   case FEXCore::IR::IROps::OP_ANDWITHFLAGS: {
     HandleNZ00Write();
     CalculatePF(Result);
-    InvalidateAF();
+    ZeroAF(); // madeira [intel-flags]
     AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
     break;
   }
@@ -5010,6 +5237,22 @@ void OpDispatchBuilder::LSLOp(OpcodeArgs) {
   // Emulate by always returning failure, this deviates from both Linux and Windows but
   // shouldn't be depended on by anything.
   SetRFLAG<FEXCore::X86State::RFLAG_ZF_RAW_LOC>(Constant(0));
+}
+
+// MADEIRA fex-wow64-int81: upstream FEX #6191 (javelina-pkwy, merged 2026-12-01, MIT) also turns
+// `int 0x81` (CNTVCT read used by recent Windows QueryPerformanceCounter) into a counter read for
+// WoW64, with the result in EDX:EAX for 32-bit code. Stock here handles it only for ARM64EC.
+// OFF unless MADEIRA_FEX_WOW64_INT81=1. Affects code generation: read once per process.
+static bool MadeiraWow64Int81() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_WOW64_INT81");
+    const bool V = E && E[0] == '1' && E[1] == '\0';
+    if (V) {
+      LogMan::Msg::EFmt("[fex-wow64-int81] on");
+    }
+    return V;
+  }();
+  return On;
 }
 
 void OpDispatchBuilder::INTOp(OpcodeArgs) {
@@ -5046,6 +5289,19 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
         constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
         if (Literal == GET_CNTVCT_LITERAL) {
           StoreGPRRegister(X86State::REG_RAX, _CycleCounter(false));
+          return;
+        }
+      } else if (MadeiraWow64Int81()) {
+        // MADEIRA fex-wow64-int81 (upstream #6191): WoW64, RAX for 64-bit mode, else EDX:EAX.
+        constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
+        if (Literal == GET_CNTVCT_LITERAL) {
+          auto Counter = _CycleCounter(false);
+          if (Is64BitMode) {
+            StoreGPRRegister(X86State::REG_RAX, Counter);
+          } else {
+            StoreGPRRegister(X86State::REG_RAX, _Bfe(OpSize::i64Bit, 32, 0, Counter));
+            StoreGPRRegister(X86State::REG_RDX, _Bfe(OpSize::i64Bit, 32, 32, Counter));
+          }
           return;
         }
       }
@@ -5261,8 +5517,44 @@ void OpDispatchBuilder::UMWaitOp(OpcodeArgs) {
   }
 }
 
+// iOS-Madeira (upstream-fex-zen2-ops; port of willfaust/FEX 1d6c4de, Will Faust, MIT): opt-in
+// with env.MADEIRA_FEX_ZEN2_OPS = 1 in the game's own config. Off (the default), the three
+// opcodes below raise the illegal-instruction exception they raised before.
+static bool MadeiraZen2Ops() {
+  static int Mode = -1; /* plain int: word-sized global, matching the iOS relocation guards */
+  if (Mode < 0) {
+    const char* Opt = getenv("MADEIRA_FEX_ZEN2_OPS");
+    Mode = (Opt && Opt[0] == '1') ? 1 : 0;
+  }
+  return Mode == 1;
+}
+
+// iOS-Madeira: MONITORX (0F 01 FA) / MWAITX (0F 01 FB), AMD's user-mode monitor/wait, which a
+// Zen 2 console-style title spins on in its wait loops whatever CPUID says. Without them every
+// pass of such a loop raised an illegal instruction for the host to emulate.
+// MONITORX only arms a monitor, so a NOP is exact; MWAITX may return at any time (a write to
+// the range, an interrupt, its timer), so a yield is a valid wake-up, as PAUSE does. Neither
+// touches flags.
+void OpDispatchBuilder::MonitorXOp(OpcodeArgs) {
+  if (!MadeiraZen2Ops()) {
+    InvalidOp(Op);
+    return;
+  }
+}
+
+void OpDispatchBuilder::MWaitXOp(OpcodeArgs) {
+  if (!MadeiraZen2Ops()) {
+    InvalidOp(Op);
+    return;
+  }
+  _Yield();
+}
+
 void OpDispatchBuilder::CLZeroOp(OpcodeArgs) {
-  if (!CTX->HostFeatures.SupportsCLZERO) {
+  // iOS-Madeira: with the switch on, no UnimplementedOp without host CLZERO. The CacheLineZero
+  // op already walks the 64-byte line with zero stores when the host cannot DC ZVA it
+  // (JIT/MemoryOps.cpp). HostFeatures.SupportsCLZERO and CPUID are left as they were.
+  if (!CTX->HostFeatures.SupportsCLZERO && !MadeiraZen2Ops()) {
     UnimplementedOp(Op);
     return;
   }

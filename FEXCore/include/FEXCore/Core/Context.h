@@ -194,6 +194,9 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
 
+  // madeira [unity-player]: the frontend saw UnityPlayer.dll map (IL2CPP games have no mono DLL).
+  FEX_DEFAULT_VISIBILITY virtual void MarkUnityPlayerDetected() = 0;
+
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoBackpatcherBlock(uint64_t BlockEntry) = 0;
 private:
 };

@@ -482,6 +482,30 @@ namespace CPU {
     }
     return -2;
   }
+
+  /* madeira [dead-thread-codebuf] rev=dead-thread-codebuf-1: the owner's host thread is gone, so nothing reads its
+   * L1/L2 caches, call-ret stack or frame again. Those are deliberately not touched: they may lie in memory that was
+   * reclaimed with the thread. Only the two things other threads can still reach are moved on: the code buffer
+   * reference, and LookupCache::Shared, which code invalidation follows (it holds CodeInvalidationMutex exclusively,
+   * the sweeper holds it shared, so the two never overlap). */
+  size_t CPUBackend::IosReleaseEndedThread(const fextl::shared_ptr<CodeBuffer>& LatestBuf) {
+    fextl::shared_ptr<CodeBuffer> Prev;
+    fextl::vector<fextl::shared_ptr<CodeBuffer>> PrevSignal;
+    {
+      uint64_t Expected = 0;
+      if (!IosMigrateLock.compare_exchange_strong(Expected, IosMigrateLockGuard::Me(), std::memory_order_acquire, std::memory_order_relaxed)) {
+        return 0; // in use, or the thread ended while it held the lock: waiting could last for ever
+      }
+      if (CurrentCodeBuffer != LatestBuf) {
+        Prev = std::exchange(CurrentCodeBuffer, LatestBuf);
+        ThreadState->LookupCache->Shared = LatestBuf->LookupCache.get();
+      }
+      PrevSignal.swap(SignalHandlerCodeBuffers);
+      IosMigrateLock.store(0, std::memory_order_release);
+    }
+    return Prev ? Prev->TotalAllocationSize() : 0;
+    // Prev and PrevSignal drop here, with no lock of ours held; the last reference gives the buffer back to the pool.
+  }
 #endif
 
 #if defined(FEX_IOS_HOST) && defined(_WIN32)
@@ -604,6 +628,78 @@ namespace CPU {
    * for the same generation while the last pass skipped anyone: every 16th
    * trigger (a compile), at most 256 times per generation. Threads leave
    * simulation on every syscall, so a retry catches them native-side. */
+  /* madeira [dead-thread-codebuf] rev=dead-thread-codebuf-1, env MADEIRA_FEX_DEAD_THREAD_FREE = 1 (opt-in, read by the
+   * ARM64EC module, which is the only caller of IosSweepKeepEndedThread).
+   *
+   * ml-er6 keeps the FEX state of a thread that another thread terminates, because on iOS the victim may still be
+   * running. That state holds one reference to the code buffer that was current at that moment, for ever: up to
+   * 128 MB of the JIT pool per terminated thread. Slay the Spire 2 terminates two threads early in a run; both
+   * 128 MB buffers were lost, FEX fell back to 32, 8 and 4 MB ones, and after 11 minutes no buffer could be had
+   * at all ("EXEC ALLOC FAILED even at 0x100000 - JIT pool exhausted"), which froze the game.
+   *
+   * With the switch the module hands such a thread over here. The sweep asks whether its host thread has really
+   * ended (set in pthread_exit_wrapper, not when the server marks it terminated) and only then moves its reference to
+   * the current buffer, at every generation. The rest of the state stays allocated, as before. */
+  namespace {
+    struct IosEndedSlot {
+      FEXCore::Core::InternalThreadState* Thread;
+      uint32_t Tid;
+      bool Ended;
+    };
+    constexpr size_t IosEndedSlotMax = 64;
+    IosEndedSlot IosEndedSlots[IosEndedSlotMax]; // entries are only added; guarded by IosSweepRegistryLock
+    size_t IosEndedSlotCount = 0;
+    bool (*IosHostThreadEnded)(uint32_t Tid) = nullptr;
+  } // namespace
+
+  extern "C" void IosSweepKeepEndedThread(FEXCore::Core::InternalThreadState* Thread, uint32_t Tid, bool (*Ended)(uint32_t)) {
+    std::scoped_lock lk {IosSweepRegistryLock()};
+    for (size_t i = 0; i < IosEndedSlotCount; i++) {
+      if (IosEndedSlots[i].Thread == Thread) {
+        return;
+      }
+    }
+    if (IosEndedSlotCount == IosEndedSlotMax) {
+      LogMan::Msg::EFmt("[dead-thread-codebuf] table full: the code buffer of TID {:#x} stays pinned", Tid);
+      return;
+    }
+    IosHostThreadEnded = Ended;
+    IosEndedSlots[IosEndedSlotCount++] = {Thread, Tid, false};
+  }
+
+  // Runs inside the sweep (IosSweepBusy held), before the gate closes. Returns how many threads have not ended yet.
+  static int IosSweepEndedThreads(const fextl::shared_ptr<CodeBuffer>& Latest) {
+    IosEndedSlot Snap[IosEndedSlotMax];
+    size_t Count = 0;
+    bool (*EndedFn)(uint32_t) = nullptr;
+    {
+      std::scoped_lock lk {IosSweepRegistryLock()};
+      Count = IosEndedSlotCount;
+      EndedFn = IosHostThreadEnded;
+      for (size_t i = 0; i < Count; i++) {
+        Snap[i] = IosEndedSlots[i];
+      }
+    }
+    int NotYet = 0;
+    for (size_t i = 0; i < Count; i++) {
+      if (!Snap[i].Ended) {
+        if (!EndedFn(Snap[i].Tid)) {
+          NotYet++;
+          continue;
+        }
+        std::scoped_lock lk {IosSweepRegistryLock()};
+        IosEndedSlots[i].Ended = true;
+      }
+      const size_t Freed = Snap[i].Thread->CPUBackend->IosReleaseEndedThread(Latest);
+      static std::atomic<int> LogCount {0};
+      if (Freed && LogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LogMan::Msg::EFmt("[dead-thread-codebuf] rev=dead-thread-codebuf-1 TID {:#x} has ended: let go of its 0x{:x} code buffer",
+                          Snap[i].Tid, Freed);
+      }
+    }
+    return NotYet;
+  }
+
   static std::atomic<uint32_t> IosSweepRetryLeft {0};
   static std::atomic<uint32_t> IosSweepThrottle {0};
   static std::atomic<int> IosSweepLastSkipped {0};
@@ -628,6 +724,8 @@ namespace CPU {
       IosSweepRetryLeft.fetch_sub(1, std::memory_order_relaxed);
     }
     auto Latest = CallerThread->CPUBackend->GetCodeBufferManager().GetLatest();
+
+    const int EndedNotYet = IosSweepEndedThreads(Latest);   /* [dead-thread-codebuf]: 0 when the switch is off */
 
     IosSweepSlot Snap[IosSweepSlotMax];
     size_t SnapCount = 0;
@@ -671,7 +769,7 @@ namespace CPU {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&IosCodeBufferSweepGate, 0, __ATOMIC_SEQ_CST);
     IosSweepLastGen.store(Gen, std::memory_order_relaxed);
-    IosSweepLastSkipped.store(InSimSkip + SigPinSkip + Raced, std::memory_order_relaxed);   /* ml1106 */
+    IosSweepLastSkipped.store(InSimSkip + SigPinSkip + Raced + EndedNotYet, std::memory_order_relaxed);   /* ml1106 */
     IosSweepBusy.store(0, std::memory_order_release);
 
     static std::atomic<int> SweepLogCount {0};

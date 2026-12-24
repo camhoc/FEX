@@ -18,6 +18,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/GuestCodeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -58,6 +59,7 @@ $end_info$
 #include <mutex>
 #include <utility>
 #include <unordered_map>
+#include <new> // fex-wow-threads-ctor (placement new for the thread map)
 #include <ntstatus.h>
 #include <windef.h>
 #include <winternl.h>
@@ -81,9 +83,14 @@ using FEX::Windows::WOW64::CurrentTEB;
  * libFEXCore_Base.a and xtajit64.dll's copy, so it needs its own storage for the RX->RW alias
  * distance used by every JIT code write. Set in BTCpuProcessInit before InitCore(), because the
  * dispatcher's emit path reads it through the JIT class constructor. */
+extern "C" bool madeira_fex_codebuf_lockfix;  // FEXCore Core.cpp, fex-codebuf-lockfix
+extern "C" bool madeira_fex_smc_crosspage;    // InvalidationTracker.cpp, fex-smc-crosspage
+
 namespace FEXCore::DualMap {
 int64_t WriteOffset = 0;
 } // namespace FEXCore::DualMap
+
+extern bool MadeiraIosbWow; // Common/WinAPI/IO.cpp, madeira [fex-iosb-wow]
 
 /* Storage for the TEB TSD offset declared in IosTeb.h. Shared with IosMonoBridge.cpp, which also
  * has to read a TEB without touching x18. */
@@ -105,6 +112,9 @@ static uint32_t IosTebTsdImportFound = 0;
  * (which belongs to libpthread). */
 extern "C" uint32_t IosTebTsdOffset;
 #endif
+// ml-erE013: jit-inval for the WOW64 module. FEXCore's switch (Core.cpp, 0 = old behaviour); this module
+// sets it in BTCpuProcessInit and InvalidateGuestCodeRange reads it for the NoFilter half.
+extern "C" uint32_t FEX_MadeiraJitInvalCheck;
 
 /* MADEIRA ml800: report-then-die for BTCpuProcessInit.
  *
@@ -271,6 +281,7 @@ struct TLS {
 
 struct FrontendThreadData {
   bool InLockedRWXRead {};
+  FEX::Windows::ScopedHandle TermHandle; // MADEIRA [term-suspend]: only set when MADEIRA_FEX_TERM_SUSPEND=1
   // MADEIRA ml1430: syscall parking for the code-buffer sweeper (see IosWowSyscallC).
   // IosInSim is the sweeper's per-thread "may be executing emitted code" byte; it is 0
   // only while the thread is blocked in an outermost-level syscall whose return can be
@@ -359,7 +370,41 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
-std::mutex ThreadCreationMutex;
+// fex-wow-recursive-tcm (ported from BCD 0.1.1023 tools/patch-fex-ios-wow-recursive-tcm.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in).
+// wow64.dll's NtProtectVirtualMemory thunk holds this lock from BTCpuNotifyMemoryProtect(FALSE) to (TRUE) while the unix call stores the
+// old protection through the 32-bit program's own pointer. A library that passes a pointer into an SMC-armed page makes the store fault,
+// and the exception path takes this lock again on the same thread. A std::mutex waits for itself for ever; with
+// MADEIRA_FEX_WOW_TCM_RECURSIVE=1 this one lets its owner in again. Unset: it behaves as the std::mutex it wraps. Zero-state (constinit).
+static bool IosTcmRecursiveOn = false;
+class RecursiveThreadCreationMutex {
+public:
+  void lock() {
+    const auto Self = reinterpret_cast<uintptr_t>(CurrentTEB());
+    if (IosTcmRecursiveOn && Self && Owner.load(std::memory_order_relaxed) == Self) {
+      ++Depth;
+      return;
+    }
+    M.lock();
+    Owner.store(Self, std::memory_order_relaxed);
+    Depth = 1;
+  }
+
+  void unlock() {
+    if (Depth > 1) {
+      --Depth;
+      return;
+    }
+    Depth = 0;
+    Owner.store(0, std::memory_order_relaxed);
+    M.unlock();
+  }
+
+private:
+  std::mutex M;
+  std::atomic<uintptr_t> Owner {0};
+  uint32_t Depth {0};
+};
+constinit RecursiveThreadCreationMutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -560,6 +605,29 @@ namespace Context {
 // in the JIT. `Context` itself is a HOST pointer (ntdll's CPU area, or a caller stack temporary);
 // WowTEB is the GUEST TEB32 address, see GetWowTEB(). Applies to both directions and therefore to
 // BTCpuGetContext/BTCpuSetContext, which only move whole WOW64_CONTEXTs through ntdll.
+// madeira [x87-flags] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine FEX patch 0006 (MIT)
+// The WoW64 context conversion carries all eight x87 exception flags (IE..ES), not only IE. Same switch as the JIT
+// (MADEIRA_FEX_X87_FLAGS = 0 turns it off), which logs it; read once per process.
+static bool MadeiraWowX87Flags() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_X87_FLAGS");
+    return !(E && E[0] == '0' && E[1] == '\0');
+  }();
+  return On;
+}
+
+// ml-erE012: Dr0-Dr3 are GUEST addresses (the frontend compares them with the guest RIP), but the
+// InvalidationTracker takes HOST addresses and clips to the guest window, so a raw Dr value invalidated
+// nothing and an already compiled block at a new execute breakpoint never raised #DB. Read once per
+// process. MADEIRA_WOW_DR_HOST_ADDR=0 passes the raw value again (old behaviour).
+static bool MadeiraWowDrHostAddr() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_WOW_DR_HOST_ADDR");
+    return !(E && E[0] == '0' && E[1] == '\0');
+  }();
+  return On;
+}
+
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_t WowTEB, WOW64_CONTEXT* Context) {
   auto& State = Thread->CurrentFrame->State;
 
@@ -607,6 +675,11 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_
   State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+  if (MadeiraWowX87Flags()) { // madeira [x87-flags]: DE..ES (FSW bits 1-7)
+    for (int i = 1; i < 8; i++) {
+      State.flags[FEXCore::X86State::X87FLAG_IE_LOC + i] = (XSave->StatusWord >> i) & 1;
+    }
+  }
   State.AbridgedFTW = XSave->TagWord;
 
   // If any of the debug register state changed then we need to invalidate.
@@ -617,42 +690,44 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_
 
   if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
     std::scoped_lock Lock(ThreadCreationMutex);
+    // ml-erE012: guest -> host for the tracker (see MadeiraWowDrHostAddr).
+    const auto DrAddr = [](uint64_t Guest) { return MadeiraWowDrHostAddr() ? GuestWindow::ToHost(Guest) : Guest; };
     // Need to clear both context and state addresses if changed.
     // Only if the BP type was instruction class.
     if (Dr0Changed) {
       if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr0), 8, false);
       }
 
       if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[0]), 8, false);
       }
     }
     if (Dr1Changed) {
       if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr1), 8, false);
       }
 
       if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[1]), 8, false);
       }
     }
     if (Dr2Changed) {
       if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr2), 8, false);
       }
 
       if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[2]), 8, false);
       }
     }
     if (Dr3Changed) {
       if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr3), 8, false);
       }
 
       if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[3]), 8, false);
       }
     }
   }
@@ -701,6 +776,11 @@ void StoreWowContextFromState(FEXCore::Core::InternalThreadState* Thread, WOW64_
   XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
                       (State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
                       (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+  if (MadeiraWowX87Flags()) { // madeira [x87-flags]: DE..ES (FSW bits 1-7)
+    for (int i = 1; i < 8; i++) {
+      XSave->StatusWord |= (State.flags[FEXCore::X86State::X87FLAG_IE_LOC + i] & 1) << i;
+    }
+  }
   XSave->TagWord = State.AbridgedFTW;
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
@@ -916,9 +996,30 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
       ".seh_endproc;");
 }
 
+// ml-er11: IsHotSMCCodePage answers from the tracker. Set once in BTCpuProcessInit, where getenv is safe.
+// MADEIRA_WOW_HOT_SMC_CHECK=0 keeps the old answer (never hot).
+static bool MadeiraWowHotSmcCheck = true;
+
 class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
 public:
   WowSyscallHandler() = default;
+
+  // MADEIRA wow-syscall-zext: upstream FEX 07a51e7f6 (Ryan Houdek, 2026-11-20, "Wow64: Fixes incorrect
+  // zext on syscalls", FEX issue #6145), ported onto this front end. A 32-bit guest's syscall and
+  // unix-call results come back as NTSTATUS (a signed 32-bit value); widening that to 64 bits
+  // sign-extends, so a failing status left 0xFFFFFFFF in the upper half of the guest's RAX, and the
+  // returned ESP could carry upper bits the same way. With the switch on, the three values written
+  // back to the guest (EAX, ESP, EIP) are cut to 32 bits, as upstream now does by type.
+  // MADEIRA_WOW_SYSCALL_ZEXT=1 turns it on; OFF by default (unset or anything else).
+  static bool SyscallZext() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_WOW_SYSCALL_ZEXT");
+      const bool V = E && E[0] == '1' && E[1] == 0;
+      LogMan::Msg::EFmt("[wow-zext] syscall results cut to 32 bits: {} (MADEIRA_WOW_SYSCALL_ZEXT=1 turns it on)", V ? "on" : "off");
+      return V;
+    }();
+    return On;
+  }
 
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
     // MADEIRA: ESP is a guest address, so every read through it goes via the window. ReturnRSP and
@@ -983,6 +1084,10 @@ public:
     }
     // If a new context has been set, use it directly and don't return to the syscall caller
     if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall || Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
+      if (SyscallZext()) { // MADEIRA wow-syscall-zext (upstream 07a51e7f6)
+        ReturnRAX = static_cast<uint32_t>(ReturnRAX);
+        ReturnRSP = static_cast<uint32_t>(ReturnRSP);
+      }
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
       Frame->State.rip = ReturnRIP;
@@ -1028,7 +1133,16 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
-    InvalidationTracker->InvalidateAlignedInterval(GuestWindow::ToHost(Start), Length, false);
+    // ml-erE013: with MADEIRA_WOW_JIT_INVAL=1, a removal FEXCore asked for is never filtered (as ARM64EC).
+    InvalidationTracker->InvalidateAlignedInterval(GuestWindow::ToHost(Start), Length, false, FEX_MadeiraJitInvalCheck != 0);
+  }
+
+  // ml-er11 (engine review item 11): the other half of the hot SMC pages turned on in BTCpuProcessInit
+  // (ml2020). A hot page is no longer write-protected, so its blocks must check their code per instruction;
+  // FEXCore asks here (Core.cpp CompileBlock), and the SyscallHandler default always said no. FEXCore passes a
+  // GUEST page; the tracker keys hot pages by HOST address (the fault address), so convert.
+  bool IsHotSMCCodePage(uint64_t Address) override {
+    return MadeiraWowHotSmcCheck && InvalidationTracker->IsHotSMCPage(GuestWindow::ToHost(Address));
   }
 
   // ml1277: NOT guest addresses. The only caller is FEXCore's LookupCache, which marks its own
@@ -1175,6 +1289,14 @@ static const char* IosOrderedProfileReason(const fextl::string& ExePath, std::st
 
 void BTCpuProcessInit() {
   FEX::Windows::InitCRTProcess();
+#ifdef FEX_IOS_HOST
+  {
+    const char* E = getenv("MADEIRA_FEX_WOW_TCM_RECURSIVE"); // madeira [fex-wow-recursive-tcm]
+    IosTcmRecursiveOn = E && E[0] == '1';
+    const char* W = getenv("MADEIRA_FEX_IOSB_WOW"); // madeira [fex-iosb-wow]
+    MadeiraIosbWow = W && W[0] == '1';
+  }
+#endif
 
 #ifdef FEX_IOS_HOST
   /* MADEIRA: import the TEB TSD slot offset before anything reads a TEB. A missing or zero export
@@ -1397,6 +1519,16 @@ void BTCpuProcessInit() {
    * source of truth for the pool layout. A zero offset is fatal: it would send every JIT write to
    * the executable mapping, which iOS will not make writable. */
   {
+    {
+      // MADEIRA fex-codebuf-lockfix (nxrlki FEX 0002 port): default off, MADEIRA_FEX_CODEBUF_LOCKFIX=1 turns it on.
+      const char* LockFixOpt = getenv("MADEIRA_FEX_CODEBUF_LOCKFIX");
+      madeira_fex_codebuf_lockfix = LockFixOpt && strcmp(LockFixOpt, "1") == 0;
+      LogMan::Msg::IFmt("FEX: fex-codebuf-lockfix-v1 enabled={}", madeira_fex_codebuf_lockfix);
+      // MADEIRA fex-smc-crosspage (nxrlki FEX 0003 port, part 1 only on WOW64): default off.
+      const char* CrossOpt = getenv("MADEIRA_FEX_SMC_CROSSPAGE");
+      madeira_fex_smc_crosspage = CrossOpt && strcmp(CrossOpt, "1") == 0;
+      LogMan::Msg::IFmt("FEX: fex-smc-crosspage-v1 crosspage={}", madeira_fex_smc_crosspage);
+    }
     const char* rw_env = getenv("WINE_IOS_JIT_RW");
     const char* rx_env = getenv("WINE_IOS_JIT_RX");
     const char* size_env = getenv("WINE_IOS_JIT_SIZE");
@@ -1430,6 +1562,12 @@ void BTCpuProcessInit() {
   // The tracker speaks host addresses to the OS and converts at its calls into FEXCore.
   InvalidationTracker.emplace(*CTX, Threads, GuestWindow::Base);
   {
+    // MADEIRA fex-code-read-safe (MetalSharp FEX 0150 port). Default off; MADEIRA_FEX_CODE_READ_SAFE=1 turns it on.
+    const char* CodeReadOpt = getenv("MADEIRA_FEX_CODE_READ_SAFE");
+    FEXCore::GuestCodeRead::Enabled = CodeReadOpt && strcmp(CodeReadOpt, "1") == 0;
+    LogMan::Msg::IFmt("FEX: fex-code-read-safe-v1 enabled={}", FEXCore::GuestCodeRead::Enabled);
+  }
+  {
     // MADEIRA ml2020: hot SMC pages for the WoW64 module too (InvalidationTracker::EnableHotSMCPages, the
     // ARM64EC module's rule). Without it a 32-bit title's protector DLL that unpacks code into a page it also
     // executes from took the same write fault 2000 times (untrap, invalidate, recompile, trap, fault: device
@@ -1442,6 +1580,9 @@ void BTCpuProcessInit() {
     InvalidationTracker->EnableHotSMCPages(HotThreshold);
     LogMan::Msg::EFmt("[smc-hot] wow64: hot SMC pages {} (threshold {} write faults per second)", HotThreshold ? "on" : "off",
                       HotThreshold);
+    const char* Check = getenv("MADEIRA_WOW_HOT_SMC_CHECK"); // ml-er11
+    MadeiraWowHotSmcCheck = !(Check && Check[0] == '0' && Check[1] == '\0');
+    LogMan::Msg::EFmt("[smc-hot] ml-er11 wow64: per-instruction check of hot pages {}", MadeiraWowHotSmcCheck ? "on" : "off (MADEIRA_WOW_HOT_SMC_CHECK=0)");
   }
   ImageTracker.emplace(*CTX, false);
 
@@ -1474,6 +1615,14 @@ void BTCpuProcessInit() {
   }
 
   CPUFeatures.emplace(*CTX);
+  {
+    // ml-erE013: the ARM64EC jit-inval pair (no code check on an instruction that failed to decode, and an
+    // unfiltered removal when FEXCore asks for one) for 32-bit code. Default OFF for the first test:
+    // MADEIRA_WOW_JIT_INVAL=1 turns it on; unset or "0" keeps the old behaviour. Set before guest code runs.
+    const char* JitInval = getenv("MADEIRA_WOW_JIT_INVAL");
+    FEX_MadeiraJitInvalCheck = (JitInval && JitInval[0] == '1' && JitInval[1] == '\0') ? 1 : 0;
+    LogMan::Msg::EFmt("[jit-inval] ml-erE013 xtajit {}", FEX_MadeiraJitInvalCheck ? "on (MADEIRA_WOW_JIT_INVAL=1)" : "off");
+  }
 
   // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
   //
@@ -1588,13 +1737,105 @@ void BTCpuProcessInit() {
   }
 }
 
-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+/* MADEIRA [term-suspend] rev=term-suspend-1. Port of upstream FEX 71444c94b (Ryan Houdek, MIT, Nov 13 2026,
+ * "WINE: Fixes race on TerminateProcess"): before NtTerminateProcess kills the other threads, suspend them, so
+ * none of them dies holding one of this module's locks and leaves the last thread waiting on it for ever.
+ * OFF unless env MADEIRA_FEX_TERM_SUSPEND = 1. On the iOS host it also needs MADEIRA_REAL_SUSPEND = 1, because
+ * without it a suspend does not stop the thread (see ml1200 in BTCpuThreadTerm) and this would do nothing useful.
+ * Differences from upstream: the per-thread handle is only taken when the switch is on, and the wait is capped
+ * at TermSuspendMaxPasses passes of 50 ms (upstream loops until every thread is suspended). Read once. */
+static bool TermSuspend() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_TERM_SUSPEND");
+    bool V = E && E[0] == '1' && E[1] == '\0';
+#ifdef FEX_IOS_HOST
+    const char* R = getenv("MADEIRA_REAL_SUSPEND");
+    const bool Real = R && R[0] == '1';
+    if (V && !Real) {
+      LogMan::Msg::EFmt("[term-suspend] rev=term-suspend-1 wow64 off: MADEIRA_FEX_TERM_SUSPEND=1 needs MADEIRA_REAL_SUSPEND=1");
+      V = false;
+    }
+#endif
+    if (V) {
+      LogMan::Msg::EFmt("[term-suspend] rev=term-suspend-1 wow64 on (MADEIRA_FEX_TERM_SUSPEND=1)");
+    }
+    return V;
+  }();
+  return On;
+}
 
+static void SuspendAllThreadsForTerm() {
+  static constexpr int TermSuspendMaxPasses = 20;
+  const auto CurrentThread = GetCurrentThreadId();
+  size_t Others = 0, NotYet = 0;
+  int Pass = 0;
+  for (; Pass < TermSuspendMaxPasses; ++Pass) {
+    Others = NotYet = 0;
+    {
+      // Hold the thread creation mutex so none are created while we're suspending.
+      std::scoped_lock Lock(ThreadCreationMutex);
+      for (auto& Thread : Threads) {
+        if (Thread.first == CurrentThread) {
+          continue;
+        }
+        auto* FrontendData = GetFrontendThreadData(Thread.second);
+        if (!FrontendData || !FrontendData->TermHandle) {
+          continue;
+        }
+        ++Others;
+        ULONG SuspendCount {};
+        RtlWow64SuspendThread(*FrontendData->TermHandle, &SuspendCount);
+        if (SuspendCount != 0) {
+          // Already suspended by an earlier pass: this waits until the thread has really stopped.
+          CONTEXT TmpContext;
+          TmpContext.ContextFlags = CONTEXT_CONTROL;
+          NtGetContextThread(*FrontendData->TermHandle, &TmpContext);
+        } else {
+          ++NotYet;
+        }
+      }
+    }
+    if (NotYet == 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  LogMan::Msg::EFmt("[term-suspend] rev=term-suspend-1 wow64 other-threads={} not-suspended={} passes={}{}", Others, NotYet, Pass + (NotYet == 0),
+                    NotYet ? " GAVE UP" : "");
+}
+
+void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+  if (!After && TermSuspend()) {
+    SuspendAllThreadsForTerm();
+  }
+}
+
+#ifdef FEX_IOS_HOST
+// fex-thread-init-nomem (ported from BCD 0.1.1023 tools/patch-fex-ios-thread-init-nomem.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in).
+// Not declared by FEX's winternl.h; ntdll exports it (Source/Windows/Defs/ntdll.def)
+extern "C" NTSTATUS WINAPI NtTerminateThread(HANDLE, LONG);
+#endif
 void BTCpuThreadInit() {
   static constexpr size_t DefaultWow64CS {4};
-  std::scoped_lock Lock(ThreadCreationMutex);
+  std::unique_lock Lock(ThreadCreationMutex); // fex-thread-init-nomem: released before a thread without a state ends
   FEX::Windows::InitCRTThread();
   auto* Thread = CTX->CreateThread();
+#ifdef FEX_IOS_HOST
+  /* fex-thread-init-nomem: CreateThread returns NULL when the emulator's window has no room for another thread state. The
+   * lines below used it at once and the NULL read ended the whole process. With MADEIRA_FEX_THREAD_INIT_NOMEM=1 this thread
+   * ends alone instead; the lock is released first, since the thread never returns from NtTerminateThread. */
+  static const bool IosThreadInitNoMemOn = [] {
+    const char* E = getenv("MADEIRA_FEX_THREAD_INIT_NOMEM");
+    return E && E[0] == '1';
+  }();
+  if (!Thread && IosThreadInitNoMemOn) {
+    LogMan::Msg::EFmt("[wow64-tls] tid={:#x} CreateThread returned null: no room for another thread state; this thread ends "
+                      "with STATUS_NO_MEMORY", GetCurrentThreadId());
+    Lock.unlock();
+    NtTerminateThread(NtCurrentThread(), STATUS_NO_MEMORY);
+    return;
+  }
+#endif
 
   // Default segment setup.
   auto Frame = Thread->CurrentFrame;
@@ -1631,6 +1872,12 @@ void BTCpuThreadInit() {
                     PrevSlotValue ? " - NOT ZERO, slot content did not come from this module" : "");
 
   Thread->FrontendPtr = new FrontendThreadData();
+  if (TermSuspend()) { // MADEIRA [term-suspend]: a handle to this thread for SuspendAllThreadsForTerm
+    HANDLE Self = INVALID_HANDLE_VALUE;
+    NtDuplicateObject(NtCurrentProcess(), GetCurrentThread(), NtCurrentProcess(), &Self,
+                      THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, 0);
+    GetFrontendThreadData(Thread)->TermHandle.reset(Self);
+  }
 
 #ifdef FEX_IOS_HOST
   // MADEIRA ml1430: route this thread's syscalls through the parking entry and let the
@@ -1643,6 +1890,22 @@ void BTCpuThreadInit() {
   }
 #endif
 
+#ifdef FEX_IOS_HOST
+  /* fex-wow-threads-ctor (ported from BCD 0.1.1023 tools/patch-fex-ios-wow-threads-ctor.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in; the start-up report line was dropped).
+   * A thread map that still has no initial state (max_load_factor 0: its static initialiser did not take effect, as BCD saw on
+   * iOS 18) would throw inside emplace below, and the throw ends the process. The line is always logged for such a map; the map
+   * is constructed here only with MADEIRA_FEX_WOW_THREADS_CTOR=1. A map that was initialised never gets here. */
+  if (Threads.max_load_factor() <= 0.0f) {
+    const char* CtorOpt = getenv("MADEIRA_FEX_WOW_THREADS_CTOR");
+    const bool CtorOn = CtorOpt && CtorOpt[0] == '1';
+    LogMan::Msg::EFmt("[wow64-ctor] Threads@{} max_load_factor={} bucket_count={} size={}: the static initialiser had no effect; {}",
+                      static_cast<void*>(&Threads), Threads.max_load_factor(), Threads.bucket_count(), Threads.size(),
+                      CtorOn ? "constructing the thread map now" : "left as it is (MADEIRA_FEX_WOW_THREADS_CTOR is not 1)");
+    if (CtorOn) {
+      ::new (static_cast<void*>(&Threads)) std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>();
+    }
+  }
+#endif
   auto ThreadTID = GetCurrentThreadId();
   Threads.emplace(ThreadTID, Thread);
   if (StatAllocHandler) {
@@ -2010,6 +2273,22 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
 
+  // MADEIRA fex-code-read-safe (MetalSharp FEX 0150 port): a page of code another thread locked or freed while this one
+  // was translating it. The translator takes it as not executable, and the program gets the execute fault it would have
+  // had. Passed on, the program's handler ran on top of the translation in progress, on its stack and with its locks
+  // held, for a read fault at a PC in this DLL. Only while the switch is on can the PC be inside the read.
+  if (FEXCore::GuestCodeRead::Enabled &&
+      (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+      FEXCore::GuestCodeRead::HandleFault(&Context->Pc)) {
+    static std::atomic<uint64_t> IosCodeReadFaults {0};
+    const uint64_t N = IosCodeReadFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (N <= 16 || (N % 1024) == 0) {
+      LogMan::Msg::IFmt("[fex-code-read-safe] #{} guest code became unreadable during translation (fault {:X})", N,
+                        static_cast<uint64_t>(Exception->ExceptionInformation[1]));
+    }
+    return true;
+  }
+
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     // MADEIRA: this record is still the 64-bit one wow64.dll captured, so ExceptionInformation[1]
     // is a HOST address - which is what every handler below wants, since CallRetStack, the
@@ -2143,12 +2422,29 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
 // HOST: wine/dlls/wow64/virtual.c:158/198 `addr = guest_ptr32_in( base, *addr32 )` before the call
 // and the value NtAllocateVirtualMemory(Ex) returned after it; the guest only sees it again through
 // put_addr_in() at :177/:221. Cross-process: syscall.c:1593, entry->addr, the target's host address.
+/* MADEIRA [skip-reserve] rev=skip-reserve-1. Port of upstream FEX ba800514b (Ryan Houdek, MIT, Nov 16 2026,
+ * "wow64/arm64ec: Stop tracking reserve only allocations"): memory that is reserved but not committed cannot
+ * hold code, so the tracker is not told about it; the later commit is still notified.
+ * OFF unless env MADEIRA_FEX_SKIP_RESERVE = 1. Read once per process. */
+static bool SkipReserveOnly() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_SKIP_RESERVE");
+    const bool V = E && E[0] == '1' && E[1] == '\0';
+    if (V) {
+      LogMan::Msg::EFmt("[skip-reserve] rev=skip-reserve-1 wow64 on (MADEIRA_FEX_SKIP_RESERVE=1)");
+    }
+    return V;
+  }();
+  return On;
+}
+
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
     // MEM_RESET(_UNDO) ignores the passed permissions
-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
+    const bool ReserveOnly = (Type & (MEM_COMMIT | MEM_RESERVE)) == MEM_RESERVE; // MADEIRA [skip-reserve]
+    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO)) && !(ReserveOnly && SkipReserveOnly())) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
     }
     ThreadCreationMutex.unlock();

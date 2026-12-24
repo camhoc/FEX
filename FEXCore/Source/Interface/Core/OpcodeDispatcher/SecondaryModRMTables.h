@@ -17,6 +17,8 @@ constexpr DispatchTableEntry OpDispatch_SecondaryModRMTables[] = {
 
   // REG /7
   {((3 << 3) | 1), 1, &OpDispatchBuilder::RDTSCPOp},
+  {((3 << 3) | 2), 1, &OpDispatchBuilder::MonitorXOp},
+  {((3 << 3) | 3), 1, &OpDispatchBuilder::MWaitXOp},
   {((3 << 3) | 4), 1, &OpDispatchBuilder::CLZeroOp},
 };
 

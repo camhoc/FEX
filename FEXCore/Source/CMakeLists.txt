@@ -69,6 +69,7 @@ set(SRCS
   Interface/IR/Passes/RegisterAllocationPass.cpp
   Interface/IR/Passes/x87StackOptimizationPass.cpp
   Utils/AllocWatch.cpp
+  Utils/GuestCodeRead.cpp
   Utils/LongJump.cpp
   Utils/Telemetry.cpp
   Utils/Threads.cpp
@@ -138,6 +139,15 @@ endif()
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # GCC requires libatomic to use 128-bit atomics
   list(APPEND LIBS atomic)
+endif()
+
+# On an iOS host every split lock is completed in-process by the unaligned
+# access handler, whose split path is two CAS loops that can tear under
+# contention and lose an update. Serialise them there by default.
+if (FEX_IOS_HOST_BUILD)
+  set(STRICT_IN_PROCESS_SPLIT_LOCKS_DEFAULT "true")
+else()
+  set(STRICT_IN_PROCESS_SPLIT_LOCKS_DEFAULT "false")
 endif()
 
 # Generate config

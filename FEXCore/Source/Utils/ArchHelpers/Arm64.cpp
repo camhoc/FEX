@@ -32,6 +32,9 @@ constexpr uint32_t CASPAL_INST = 0x08'60'FC'00;
 
 constexpr uint32_t CASAL_MASK = 0x3F'E0'FC'00;
 constexpr uint32_t CASAL_INST = 0x08'E0'FC'00;
+// madeira [atomic-byte]: CAS with any acquire/release bits (CAS, CASA, CASL, CASAL), any size. Not CASP (bit 23 = 0).
+constexpr uint32_t CASANY_MASK = 0x3F'A0'7C'00;
+constexpr uint32_t CASANY_INST = 0x08'A0'7C'00;
 
 constexpr uint32_t ATOMIC_MEM_MASK = 0x3B200C00;
 constexpr uint32_t ATOMIC_MEM_INST = 0x38200000;
@@ -417,6 +420,7 @@ static uint64_t IosAtomicWritableAlias(uint64_t Addr, uint64_t Size = 16) {
    * forwarded because they are WINE-prefixed). Read once. */
   static uint64_t RxBase = 0;
   static uint64_t RxSize = 0;
+  static uint64_t HoleOff[2] = {0, 0}, HoleEnd[2] = {0, 0};   // pool-pair-below: WINE_IOS_JIT_HOLE / HOLE2 "<off>:<end>" (hex pool offsets)
   static bool Probed = false;
   if (!Probed) {
     Probed = true;
@@ -424,9 +428,23 @@ static uint64_t IosAtomicWritableAlias(uint64_t Addr, uint64_t Size = 16) {
     const char* SzEnv = getenv("WINE_IOS_JIT_SIZE");
     RxBase = RxEnv ? strtoull(RxEnv, nullptr, 16) : 0;
     RxSize = SzEnv ? strtoull(SzEnv, nullptr, 16) : 0;
+    const char* HoleNames[2] = {"WINE_IOS_JIT_HOLE", "WINE_IOS_JIT_HOLE2"};
+    for (int h = 0; h < 2; ++h) {
+      const char* Env = getenv(HoleNames[h]);
+      char* Colon = nullptr;
+      if (Env) {
+        HoleOff[h] = strtoull(Env, &Colon, 16);
+        HoleEnd[h] = (Colon && *Colon == ':') ? strtoull(Colon + 1, nullptr, 16) : 0;
+        if (HoleEnd[h] <= HoleOff[h]) { HoleOff[h] = HoleEnd[h] = 0; }
+      }
+    }
   }
+  /* pool-pair-below: with the exe window inside the pool's hole an address in [RxBase, RxBase + RxSize) may be a
+   * plain image address, not pool memory: the hole part is not the pool. */
+  const uint64_t PoolOff = Addr - RxBase;
+  const bool InHole = RxBase && Addr >= RxBase && ((PoolOff - HoleOff[0] < HoleEnd[0] - HoleOff[0]) || (PoolOff - HoleOff[1] < HoleEnd[1] - HoleOff[1]));
   /* ml656: not the fixed pool -> try the anonymous alias table before giving up. */
-  if (!RxBase || !RxSize || Addr < RxBase || Addr >= RxBase + RxSize) {
+  if (!RxBase || !RxSize || Addr < RxBase || Addr >= RxBase + RxSize || InHole) {
     const uint64_t Rw = IosMonoResolveRW(Addr, Size ? Size : 16);
     if (Rw) {
       static unsigned n;
@@ -1517,7 +1535,40 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
   }
 }
 
+#ifdef FEX_IOS_HOST
+/* madeira [atomic-byte] rev=atomic-byte-1 (env MADEIRA_ATOMIC_BYTE = 0 turns it off).
+ * The handlers below say "8bit can't be unaligned", true for an alignment fault. On iOS the same handlers also run for
+ * stores into code pages Madeira maps RX (self-modifying-code trap, ml657), where a BYTE atomic faults like any other
+ * size, and declined: Project Zomboid "Unhandled JIT SIGBUS CASAL ... Instruction: 0x08ebfdc6" (CASALB), SHINOBI
+ * "Unhandled JIT SIGBUS Atomic mem op 0x03 ... Instruction: 0x38e730c6" (LDSETALB). A byte access is always aligned,
+ * so a single host atomic on the writable alias does it. */
+static bool IosByteAtomicsOn() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_ATOMIC_BYTE");
+    return !(E && E[0] == '0');
+  }();
+  return On;
+}
+#endif
+
+// CASAL, or (iOS, atomic-byte on) any CAS/CASA/CASL/CASAL of any size
+static bool IsCasInst(uint32_t Instr) {
+#ifdef FEX_IOS_HOST
+  if (IosByteAtomicsOn()) {
+    return (Instr & CASANY_MASK) == CASANY_INST;
+  }
+#endif
+  return (Instr & CASAL_MASK) == CASAL_INST;
+}
+
 static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t Expected, uint64_t Addr, uint32_t* StrictSplitLockMutex) {
+#ifdef FEX_IOS_HOST
+  if (Size == 1 && IosByteAtomicsOn()) {
+    uint8_t Exp = static_cast<uint8_t>(Expected);
+    __atomic_compare_exchange_n(reinterpret_cast<uint8_t*>(Addr), &Exp, static_cast<uint8_t>(Desired), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return Exp; // the previous memory value, whether or not the swap happened
+  }
+#endif
   // Cross-cacheline CAS doesn't work on ARM
   // It isn't even guaranteed to work on x86
   // Intel will do a "split lock" which locks the full bus
@@ -1615,6 +1666,37 @@ static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSp
   uint8_t Op = (Instr >> 12) & 0xF;
 
   uint64_t Source = SourceReg == 31 ? 0 : GPRs[SourceReg];
+
+#ifdef FEX_IOS_HOST
+  if (Size == 1 && IosByteAtomicsOn()) {
+    /* madeira [atomic-byte] rev=atomic-byte-1: LDADDB/LDCLRB/LDEORB/LDSETB/SWPB (any acquire/release form) */
+    auto* P = reinterpret_cast<uint8_t*>(Addr);
+    const uint8_t Src = static_cast<uint8_t>(Source);
+    uint8_t Old = __atomic_load_n(P, __ATOMIC_RELAXED);
+    for (;;) {
+      uint8_t New;
+      switch (Op) {
+      case ATOMIC_ADD_OP: New = Old + Src; break;
+      case ATOMIC_CLR_OP: New = Old & ~Src; break;
+      case ATOMIC_EOR_OP: New = Old ^ Src; break;
+      case ATOMIC_SET_OP: New = Old | Src; break;
+      case ATOMIC_SWAP_OP: New = Src; break;
+      default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
+      }
+      if (__atomic_compare_exchange_n(P, &Old, New, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        break;
+      }
+    }
+    if (ResultReg != 31) {
+      GPRs[ResultReg] = Old; // the value before the operation, zero-extended
+    }
+    static unsigned ByteLogged;
+    if (ByteLogged < 16) {
+      LogMan::Msg::EFmt("[atomic-byte] rev=atomic-byte-1 #{} byte atomic done: insn {:08x} op {:#x} addr {:#x}", ++ByteLogged, Instr, Op, Addr);
+    }
+    return true;
+  }
+#endif
 
   if (Size == 2) {
     auto NOPExpected = [](uint16_t SrcVal, uint16_t) -> uint16_t {
@@ -2285,7 +2367,7 @@ static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalT
         LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASPAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
         return std::nullopt;
       }
-    } else if ((Instr & ArchHelpers::Arm64::CASAL_MASK) == ArchHelpers::Arm64::CASAL_INST) { // CASAL
+    } else if (ArchHelpers::Arm64::IsCasInst(Instr)) { // CASAL
       if (ArchHelpers::Arm64::HandleCASAL(GPRs, Instr, StrictSplitLockMutex)) {
         // Skip this instruction now
         return 4;
@@ -2364,6 +2446,17 @@ static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalT
     }
 
     LogMan::Msg::EFmt("Unhandled non-JIT atomic");
+#ifdef FEX_IOS_HOST
+    {
+      /* madeira [atomic-byte] rev=atomic-byte-1: name the instruction (the line above carries none) */
+      static std::atomic<uint32_t> NonJitDeclines {0};
+      const uint32_t N = NonJitDeclines.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (N <= 16 || (N % 1000) == 0) {
+        LogMan::Msg::EFmt("[atomic-byte] rev=atomic-byte-1 non-JIT decline #{} pc={:#x} insn={:08x} prev={:08x} next={:08x}", N, ProgramCounter,
+                          Instr, (ProgramCounter & 0xfff) >= 4 ? PC[-1] : 0u, (ProgramCounter & 0xfff) <= 0xff8 ? PC[1] : 0u);
+      }
+    }
+#endif
     return std::nullopt;
   }
 
@@ -2381,7 +2474,7 @@ static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalT
       LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASPAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
       return std::nullopt;
     }
-  } else if ((Instr & ArchHelpers::Arm64::CASAL_MASK) == ArchHelpers::Arm64::CASAL_INST) { // CASAL
+  } else if (ArchHelpers::Arm64::IsCasInst(Instr)) { // CASAL
     if (ArchHelpers::Arm64::HandleCASAL(GPRs, Instr, StrictSplitLockMutex)) {
       // Skip this instruction now
       return 4;
@@ -2625,5 +2718,31 @@ static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalT
   return std::nullopt;
 }
 
+
+#ifdef FEX_IOS_HOST
+void HandleSplitAtomicFromJIT(uint64_t* GPRs, uintptr_t ProgramCounter, FEXCore::Core::CpuStateFrame* Frame) {
+  const uint32_t Instr = *reinterpret_cast<const uint32_t*>(ProgramCounter);
+  auto CTX = static_cast<Context::ContextImpl*>(Frame->Thread->CTX);
+  uint32_t* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
+
+  bool Handled = false;
+  if ((Instr & CASPAL_MASK) == CASPAL_INST) {
+    Handled = HandleCASPAL(Instr, GPRs, StrictSplitLockMutex);
+  } else if ((Instr & CASAL_MASK) == CASAL_INST) {
+    Handled = HandleCASAL(GPRs, Instr, StrictSplitLockMutex);
+  } else if ((Instr & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST) {
+    Handled = HandleAtomicMemOp(Instr, GPRs, StrictSplitLockMutex);
+  }
+
+  /* PLA-244: counted; the first 8 and every 65536th are logged, with the count. */
+  static uint64_t SplitLocks;
+  const uint64_t N = __atomic_add_fetch(&SplitLocks, 1, __ATOMIC_RELAXED);
+  if (!Handled) {
+    LogMan::Msg::EFmt("Unhandled JIT split lock: PC: 0x{:x} Instruction: 0x{:08x}", ProgramCounter, Instr);
+  } else if (N <= 8 || (N % 65536) == 0) {
+    LogMan::Msg::DFmt("JIT split lock #{} (the first 8 and every 65536th are logged): pc: {:X}", N, ProgramCounter);
+  }
+}
+#endif
 
 } // namespace FEXCore::ArchHelpers::Arm64
