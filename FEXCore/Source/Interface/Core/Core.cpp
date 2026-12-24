@@ -1995,6 +1995,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 
   auto Thread = Frame->Thread;
+#ifdef FEX_IOS_HOST
+  FEXCore::CPU::CPUBackend::IosCompileScope CompileScope {*Thread->CPUBackend}; // madeira [fex-compile-guard]
+#endif
   FEXCORE_PROFILE_SCOPED("CompileBlock");
 #ifdef FEX_IOS_HOST
   // fex-spin-park: a thread's first block is compiled (or found) on that thread, through its own lookup cache.
@@ -3353,6 +3356,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
   FEXCORE_PROFILE_SCOPED("CompileSingleStep");
   auto Thread = Frame->Thread;
+#ifdef FEX_IOS_HOST
+  FEXCore::CPU::CPUBackend::IosCompileScope CompileScope {*Thread->CPUBackend}; // madeira [fex-compile-guard]
+#endif
 
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 

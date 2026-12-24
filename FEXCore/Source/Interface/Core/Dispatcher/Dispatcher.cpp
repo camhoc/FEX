@@ -13,6 +13,7 @@
 #include "Common/VectorRegType.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
+#include "Interface/Core/Dispatcher/Arm64ECFastLocks.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/IosProfMap.h"
 #include "Interface/Core/LookupCache.h"
@@ -45,6 +46,12 @@
 // Set by ARM64EC/Module.cpp before the dispatcher is emitted, once every thread's frame carries
 // PEB->EcCodeBitMap (CpuStateFrame::IosEcCodeBitMap): the loop top's EC code check loads it from there.
 extern "C" uint32_t IosEcCodeBitMapCached = 0;
+
+// madeira [fex-fast-locks]: set by ARM64EC/Module.cpp before the dispatcher is emitted. The targets are Wine's native
+// RtlEnterCriticalSection / RtlLeaveCriticalSection; 0 = not found, no block uses the stub.
+extern "C" uint64_t IosFastLocksEnabled = 0;
+extern "C" uint64_t IosFastEnterCSTarget = 0;
+extern "C" uint64_t IosFastLeaveCSTarget = 0;
 #endif
 
 namespace FEXCore::CPU {
@@ -157,6 +164,9 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::BiDirectionalLabel LoopTop {};
 
 #ifdef ARCHITECTURE_arm64ec
+#ifdef FEX_IOS_HOST
+  ARMEmitter::BackwardLabel EnterECReturn {}; // [fex-fast-locks]: enter the block for x9, which State.rip already holds
+#endif
   (void)b(&LoopTop);
 
   AbsoluteLoopTopAddressEnterECFillSRA = GetCursorAddress<uint64_t>();
@@ -207,6 +217,7 @@ void Dispatcher::EmitDispatcher() {
    * DllMain at unix_calls=4523 (same shape as the dispatcher-guard regression
    * in feedback_fex_dispatcher_guard_regression.md). Reverted. The host-PC
    * leak needs a different angle. */
+  (void)Bind(&EnterECReturn);
   if (IosEcReturnWithRet) {
     // An L1 hit is a block compiled for this address, never ARM64EC code: enter it with RET, which pops the
     // predictor entry the guest CALL pushed when it left the JIT with BLR. The trap flag, a miss and an
@@ -968,6 +979,18 @@ void Dispatcher::EmitDispatcher() {
       ABIPointers[ABI] = GenerateABICall(ABI);
     }
   }
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (IosFastLocksEnabled) {
+    FastLocks = EmitArm64ECFastLocks(*this,
+                                     {
+                                       .TebTsdOffset = IosTebTsdOffset,
+                                       .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+                                       .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+                                     },
+                                     &EnterECReturn);
+  }
+#endif
 
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
@@ -3213,6 +3236,10 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
     Ptrs.SplitAtomicHandler = SplitAtomicHandlerAddress;
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    Thread->CurrentFrame->IosFastEnterCS = FastLocks.EnterCS;
+    Thread->CurrentFrame->IosFastLeaveCS = FastLocks.LeaveCS;
+#endif
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
@@ -3263,6 +3290,7 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
 
     .SRAGPRMapping = GetSRAGPRMapping(),
     .SRAFPRMapping = GetSRAFPRMapping(),
+    .FastLocks = FastLocks,
   };
 }
 

@@ -22,6 +22,17 @@ namespace Core {
   };
 } // namespace Core
 
+// madeira [fex-fast-locks]: the stubs of Dispatcher/Arm64ECFastLocks.h. All 0 while the switch is off.
+struct Arm64ECFastLockAddresses {
+  uint64_t Fallback {};
+  uint64_t EnterCS {};
+  uint64_t LeaveCS {};
+  // The instructions that can fault on a bad section, before anything was changed: the frontend sends them to Fallback.
+  uint64_t EnterCSFaultPC {};
+  uint64_t LeaveCSFaultPC {};
+  uint64_t LeaveCSStoreFaultPC {};
+};
+
 struct SignalDelegatorConfig {
   using SRAIndexMapping = std::array<uint8_t, 16>;
 
@@ -53,6 +64,8 @@ struct SignalDelegatorConfig {
   // SRA index mapping.
   SRAIndexMapping SRAGPRMapping;
   SRAIndexMapping SRAFPRMapping;
+
+  Arm64ECFastLockAddresses FastLocks {};
 };
 
 class SignalDelegator {

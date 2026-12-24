@@ -559,6 +559,12 @@ struct CpuStateFrame {
    * null when the ring is off. Published to the thread's TEB at 0x1710 (the
    * ActivityId field, unused by Wine) so the fault reporters can dump it. */
   uint64_t* IosBlockRing {};
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  // madeira [fex-fast-locks]: this process's EnterCS / LeaveCS stubs; only blocks compiled with the switch on read them.
+  uint64_t IosFastEnterCS {};
+  uint64_t IosFastLeaveCS {};
+#endif
 };
 
 #if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)

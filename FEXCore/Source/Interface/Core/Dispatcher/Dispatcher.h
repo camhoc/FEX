@@ -5,6 +5,7 @@
 #include "Interface/Core/Interpreter/InterpreterOps.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/fextl/memory.h>
 
 #include <array>
@@ -91,6 +92,7 @@ private:
   uint64_t GuestSignal_SIGSEGV {};
   uint64_t GuestSignal_SynchronousFault {};
 
+  Arm64ECFastLockAddresses FastLocks {}; // [fex-fast-locks]
   uint64_t PauseReturnInstruction {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
   /**  @} */

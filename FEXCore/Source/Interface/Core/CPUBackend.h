@@ -163,6 +163,21 @@ namespace CPU {
      * the sweeper). Lock order where nested: LookupCache write lock, THEN
      * IosMigrateLock. SharedCodeBufferManager::LatestMutex is never held around either. */
     mutable std::atomic<uint64_t> IosMigrateLock {0};   /* ml1035: holds the owner's TEB|1 */
+    /* madeira [fex-compile-guard] rev=fex-compile-guard-1 (ported from BCD 0.1.1024 FEX commit 2ad1c47a5, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see
+     * LICENSE-BCD.md; modified for Madeira 2026-12-22: opt-in).
+     * InSimulation only covers emitted code. While this scope is alive the owner is compiling and uses its current
+     * generation and lookup cache from C++, so the sweeper leaves the thread alone. env.MADEIRA_FEX_COMPILE_GUARD = 1. */
+    class IosCompileScope {
+    public:
+      explicit IosCompileScope(CPUBackend& Backend);
+      ~IosCompileScope();
+      IosCompileScope(const IosCompileScope&) = delete;
+      IosCompileScope& operator=(const IosCompileScope&) = delete;
+
+    private:
+      CPUBackend* Held; // null when the switch is off
+    };
+    std::atomic<uint32_t> IosCompileDepth {0};
     // Returns 1 = migrated, 0 = nothing to do, -1 = skipped (signal frames
     // in flight), -2 = raced out. Caller must have established via the sweep
     // gate that this thread is outside emitted code (InSimulation == 0).

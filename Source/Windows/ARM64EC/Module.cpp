@@ -105,6 +105,10 @@ extern "C" char IosFfsNoBypass[];
 uint32_t IosFfsPeekFixup = 1; /* uint32_t, not bool: a 1-byte global here broke an lld adrp/ldr pair before (see IosTebTsdImportFound). MADEIRA_FFS_PEEK_FIXUP=0 turns it off */
 /* Defined in FEXCore Arm64Emitter.cpp; read when the dispatcher and blocks are emitted. */
 extern "C" uint32_t IosEcReturnWithRet;
+/* madeira [fex-fast-locks]: defined in FEXCore Dispatcher.cpp; read when the dispatcher and blocks are emitted. */
+extern "C" uint64_t IosFastLocksEnabled;
+extern "C" uint64_t IosFastEnterCSTarget;
+extern "C" uint64_t IosFastLeaveCSTarget;
 
 /* 2026-09-23: defined in Module.S inside `#ifdef FEX_IOS_HOST`. Referencing it
  * from this TU (which only compiles when the define is set) makes a build whose
@@ -2297,6 +2301,10 @@ NTSTATUS ProcessInit() {
     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-cmp enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+    /* madeira [fex-fast-locks]: OFF by default; MADEIRA_FEX_FAST_LOCKS=1 turns it on. Wine only, because the stubs know
+     * Wine's LockCount values. The targets are found just before InitCore. */
+    const char* FastLocksOpt = getenv("MADEIRA_FEX_FAST_LOCKS");
+    IosFastLocksEnabled = FastLocksOpt && strcmp(FastLocksOpt, "1") == 0 && IsWine && HostFeatures.SupportsAtomics;
     const char* FfsPeekOpt = getenv("MADEIRA_FFS_PEEK_FIXUP");
     IosFfsPeekFixup = (FfsPeekOpt && strcmp(FfsPeekOpt, "0") == 0) ? 0 : 1;
     LogMan::Msg::IFmt("FEX: ffs-peek enabled={}", IosFfsPeekFixup);
@@ -2401,6 +2409,23 @@ NTSTATUS ProcessInit() {
     const char* CallRetOpt = getenv("MADEIRA_FEX_CALLRET_ELIDE");
     IosCallRetStackElided = !(CallRetOpt && strcmp(CallRetOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-cmp enabled={}", IosCallRetStackElided != 0);
+  }
+#endif
+#ifdef FEX_IOS_HOST
+  {
+    /* madeira [fex-fast-locks] rev=fex-fast-locks-1: take and give back a critical section nobody else holds inside the
+     * JIT (FEXCore Dispatcher/Arm64ECFastLocks.h). Set before InitCore, which emits the stubs. */
+    const auto NativeOf = [NtDll](const char* Name) -> uint64_t {
+      const uint64_t Offset = reinterpret_cast<uint64_t>(GetProcAddress(NtDll, Name)) - NtDllBase;
+      const uint64_t Dest = NtDllRedirectionLUT && Offset < NtDllRedirectionLUTSize ? NtDllRedirectionLUT[Offset] : 0;
+      return Dest && RtlIsEcCode(NtDllBase + Dest) ? NtDllBase + Dest : 0;
+    };
+    if (IosFastLocksEnabled) {
+      IosFastEnterCSTarget = NativeOf("RtlEnterCriticalSection");
+      IosFastLeaveCSTarget = NativeOf("RtlLeaveCriticalSection");
+    }
+    LogMan::Msg::IFmt("[fex-fast-locks] rev=fex-fast-locks-1 enabled={} enter={:#x} leave={:#x}", IosFastLocksEnabled, IosFastEnterCSTarget,
+                      IosFastLeaveCSTarget);
   }
 #endif
   CTX->InitCore();
@@ -2670,6 +2695,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     *CPUArea.Area->SuspendDoorbell = 0;
     return true;
   }
+
+#ifdef FEX_IOS_HOST
+  // madeira [fex-fast-locks]: a fast lock stub faulted on the section before changing anything. Let Wine's own function
+  // do the access, so the program sees the same fault, or the same handled write to a code page, as without the stubs.
+  if (const auto& FastLocks = SignalDelegator->GetConfig().FastLocks;
+      FastLocks.Fallback && (NativeContext->Pc == FastLocks.EnterCSFaultPC || NativeContext->Pc == FastLocks.LeaveCSFaultPC ||
+                             NativeContext->Pc == FastLocks.LeaveCSStoreFaultPC)) {
+    NativeContext->Pc = FastLocks.Fallback;
+    return true;
+  }
+#endif
 
   // MADEIRA fex-code-read-safe (MetalSharp FEX 0150 port): a page of code another thread locked or freed while this one
   // was translating it. The translator takes it as not executable, and the program gets the execute fault it would have

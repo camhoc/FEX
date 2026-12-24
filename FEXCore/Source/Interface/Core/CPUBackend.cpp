@@ -440,6 +440,29 @@ namespace CPU {
   }
 
 #ifdef FEX_IOS_HOST
+  // madeira [fex-compile-guard]: see CPUBackend.h. Read on the first compile of the process.
+  static bool IosCompileGuardOn() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_COMPILE_GUARD");
+      return E && E[0] == '1';
+    }();
+    return On;
+  }
+
+  CPUBackend::IosCompileScope::IosCompileScope(CPUBackend& Backend)
+    : Held {IosCompileGuardOn() ? &Backend : nullptr} {
+    if (Held) {
+      IosMigrateLockGuard g {Held->IosMigrateLock};
+      Held->IosCompileDepth.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  CPUBackend::IosCompileScope::~IosCompileScope() {
+    if (Held) {
+      Held->IosCompileDepth.fetch_sub(1, std::memory_order_release);
+    }
+  }
+
   /* iOS-Madeira ml460 (#75): remote-migrate a PARKED thread off a stale
    * generation. Runs on the SWEEPER's thread; the caller has verified under
    * the Dekker gate that the owner is outside emitted code (InSimulation==0)
@@ -456,6 +479,9 @@ namespace CPU {
       fextl::shared_ptr<CodeBuffer> KeepAlive;
       {
         IosMigrateLockGuard g {IosMigrateLock};
+        if (IosCompileDepth.load(std::memory_order_acquire)) {
+          return -2; // [fex-compile-guard]: the owner is compiling; a later sweep retries
+        }
         KeepAlive = CurrentCodeBuffer;
       }
       if (!KeepAlive || KeepAlive == LatestBuf) {
@@ -463,6 +489,9 @@ namespace CPU {
       }
       auto lk = KeepAlive->LookupCache->AcquireWriteLock();
       IosMigrateLockGuard g {IosMigrateLock};
+      if (IosCompileDepth.load(std::memory_order_acquire)) {
+        return -2; // [fex-compile-guard]: the owner is compiling; a later sweep retries
+      }
       if (CurrentCodeBuffer != KeepAlive) {
         continue; // owner-side state moved between the peek and the locks; retry
       }

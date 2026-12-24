@@ -20,6 +20,12 @@ $end_info$
 
 #include <cstdlib>
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+// madeira [fex-fast-locks]: Dispatcher.cpp
+extern "C" uint64_t IosFastEnterCSTarget;
+extern "C" uint64_t IosFastLeaveCSTarget;
+#endif
+
 namespace FEXCore::CPU {
 
 DEF_OP(CallbackReturn) {
@@ -114,17 +120,29 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+      size_t ExitPointer = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
+#ifdef FEX_IOS_HOST
+      // madeira [fex-fast-locks]: a program that patches the exported x64 entry never gets here with this target.
+      if (NewRIP == IosFastEnterCSTarget) {
+        ExitPointer = offsetof(FEXCore::Core::CpuStateFrame, IosFastEnterCS);
+      } else if (NewRIP == IosFastLeaveCSTarget) {
+        ExitPointer = offsetof(FEXCore::Core::CpuStateFrame, IosFastLeaveCS);
+      }
+#endif
       if (CallRetStackUsed()) {
         str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
       }
-      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+      if (ExitPointer == offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC)) {
+        // The fast lock stubs run on the emulator stack and only switch when they leave.
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+      }
       if (Op->PatchSiteAddress) {
         InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
                                  Op->PatchSiteSize);
       } else {
         InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
       }
-      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+      ldr(TMP2, STATE.R(), ExitPointer);
 #ifdef FEX_IOS_HOST
       if (Op->Hint == IR::BranchHint::Call && IosEcReturnWithRet) {
         // Push the return-address predictor entry the RET in EnterEC pops (IosEcReturnWithRet in
