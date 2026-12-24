@@ -84,6 +84,8 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
   : CTX {CTX}
   , Threads {Threads} {
 #endif
+  // Asked here first, so that the environment is never read under a lock.
+  LogMan::Msg::EFmt("[tracker-heap] rev=tracker-own-heap-1 {}", TrackerOwnHeap() ? "on" : "off (MADEIRA_FEX_TRACKER_OWN_HEAP=0)");
   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
   SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
 
@@ -604,6 +606,14 @@ bool SkipEmptyRemove() {
   return EnvSwitchOn(SkipEmptyRemoveCached, "MADEIRA_FEX_SKIP_EMPTY_REMOVE");
 }
 
+// fex-dep-repromote. From the BCD fork by thebcd69 (tools/patch-fex-ios-dep-promote-stale.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+// A page made executable under DEP-off, then freed and allocated again, still counted as "already promoted", so the
+// program ended with "NoExec instruction" when it jumped there. Off: env.MADEIRA_FEX_DEP_REPROMOTE = 0.
+std::atomic<int8_t> DepRepromoteCached {-1};
+bool DepRepromote() {
+  return EnvSwitchOn(DepRepromoteCached, "MADEIRA_FEX_DEP_REPROMOTE");
+}
+
 std::atomic<uint64_t> InvalSkippedSection {0};
 std::atomic<uint64_t> InvalKeptSection {0};
 std::atomic<uint64_t> InvalSkippedAligned {0};
@@ -626,6 +636,12 @@ void ReportInvalidationFilter() {
                     RemoveSkipped.load(std::memory_order_relaxed), RemoveTaken.load(std::memory_order_relaxed));
 }
 } // namespace
+
+// Madeira tracker-own-heap, see InvalidationTracker.h.
+bool TrackerOwnHeap() {
+  static std::atomic<int8_t> Cached {-1};
+  return EnvSwitchOn(Cached, "MADEIRA_FEX_TRACKER_OWN_HEAP");
+}
 
 InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::InvalidateContainingSection(uint64_t Address, bool Free) {
 #ifdef FEX_IOS_HOST
@@ -688,6 +704,9 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
       }
       XIntervals.Remove({SectionBase, SectionBase + SectionSize});
       RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+      if (DEPDisabled && DepRepromote()) { // fex-dep-repromote: a freed page is no longer promoted
+        DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+      }
     } else {
       RemoveSkipped.fetch_add(1, std::memory_order_relaxed);
     }
@@ -772,6 +791,9 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     }
     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    if (DEPDisabled && DepRepromote()) { // fex-dep-repromote: a freed page is no longer promoted
+      DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    }
     ForgetHotSMCPages(AlignedBase, AlignedBase + AlignedSize);
   }
 }
@@ -1091,8 +1113,8 @@ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address,
   const auto Base = Address & FEXCore::Utils::FEX_PAGE_MASK;
   const auto AlignedSize = (Address - Base + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
 
-  std::vector<HANDLE> Stale;
-  std::vector<std::pair<uint64_t, uint64_t>> Recheck;
+  TrackerVector<HANDLE> Stale;
+  TrackerVector<std::pair<uint64_t, uint64_t>> Recheck;
   uint64_t Group = 0;
   bool Joined = false;
   {
@@ -1305,7 +1327,8 @@ FEXCore::IntervalList<uint64_t>::Interval InvalidationTracker::PromoteDEPRegionL
   const auto AlignedSize = (BaseAddress - AlignedBase + Info.RegionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
   FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
 
-  if (DEPPromotedIntervals.Query(Address).Enclosed) {
+  // fex-dep-repromote: the record counts only while the page is still executable
+  if (DEPPromotedIntervals.Query(Address).Enclosed && (XIntervals.Query(Address).Enclosed || !DepRepromote())) {
     return ProtInterval;
   }
 

@@ -617,6 +617,11 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   Thread->OpDispatcher->SetMultiblock(Config.Multiblock);
   LogMan::Msg::EFmt("[TI-IC] lookupcache");
   Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this);
+#ifdef FEX_IOS_HOST
+  if (!Thread->LookupCache->GetL1Pointer()) { // fex-lookup-nomem, see LookupCache.cpp
+    return;
+  }
+#endif
   LogMan::Msg::EFmt("[TI-IC] decoder");
   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>(this);
@@ -725,6 +730,13 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
 #endif
 
   InitializeCompiler(Thread);
+#ifdef FEX_IOS_HOST
+  if (!Thread->LookupCache->GetL1Pointer()) {
+    // fex-lookup-nomem: no room for the lookup cache; the frontend ends this thread with STATUS_NO_MEMORY
+    DestroyThread(Thread);
+    return nullptr;
+  }
+#endif
 
   Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
 
@@ -902,7 +914,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
 
   // The FULL reservation -- see the note above. This decommit is what returns
   // the pages; clipping it strands the remainder resident.
-  FEXCore::Allocator::VirtualDontNeed(Thread->CallRetStackBase, TS::CALLRET_STACK_SIZE);
+  FEXCore::Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::CallRetStackBytes());   /* fex-callret-small: the thread's own size */
 
   for (size_t i = 0; i < CallRetSiteCount; ++i) {
     if (Site && strcmp(Site, CallRetSiteNames[i]) == 0) {
@@ -912,7 +924,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
   }
 
   const uint64_t N = CallRetResets.fetch_add(1, std::memory_order_relaxed) + 1;
-  const uint64_t B = CallRetBytesReset.fetch_add(TS::CALLRET_STACK_SIZE, std::memory_order_relaxed) + TS::CALLRET_STACK_SIZE;
+  const uint64_t B = CallRetBytesReset.fetch_add(FEXCore::Core::CallRetStackBytes(), std::memory_order_relaxed) + FEXCore::Core::CallRetStackBytes();
 
 #ifdef FEX_IOS_HOST
   // Closing summary for the generation we just left, filled under the lock and
@@ -983,7 +995,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
 
   if ((N & 0x3ff) == 0) {
     LogMan::Msg::EFmt("[callret] ml610 resets={} bytes={}MB per_reset={}KB site={} by_site core={} cpubackend={} jit-rollover={}", N,
-                      B >> 20, TS::CALLRET_STACK_SIZE >> 10, Site, CallRetResetsBySite[0].load(std::memory_order_relaxed),
+                      B >> 20, FEXCore::Core::CallRetStackBytes() >> 10, Site, CallRetResetsBySite[0].load(std::memory_order_relaxed),
                       CallRetResetsBySite[1].load(std::memory_order_relaxed), CallRetResetsBySite[2].load(std::memory_order_relaxed));
   }
 }
@@ -2611,7 +2623,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
        * out-of-window says the predictor stack was reset and no chain exists. */
       const uint64_t CRBase = Frame ? Frame->State.callret_sp_base : 0;
       const uint64_t CRSp = Frame ? Frame->State.callret_sp : 0;
-      const uint64_t CREnd = CRBase + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+      const uint64_t CREnd = CRBase + FEXCore::Core::CallRetStackBytes();
       if (!CRBase || CRSp < CRBase || CRSp >= CREnd) {
         LogMan::Msg::EFmt("[callret-chain] UNAVAILABLE sp={:#x} outside [{:#x},{:#x}) -- no chain", CRSp, CRBase, CREnd);
       } else {
@@ -2628,7 +2640,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
           }
           LogMan::Msg::EFmt("[callret-chain] #{:<2} guest_ret={:#x} host={:#x}", i, GuestRet, HostRet);
         }
-        LogMan::Msg::EFmt("[callret-chain] depth_used={:#x} nonzero={} (sp={:#x} base={:#x})", CRBase + FEXCore::Core::InternalThreadState::CALLRET_DEFAULT_OFFSET - CRSp,
+        LogMan::Msg::EFmt("[callret-chain] depth_used={:#x} nonzero={} (sp={:#x} base={:#x})", CRBase + FEXCore::Core::CallRetDefaultOffset() - CRSp,
                           NonZero, CRSp, CRBase);
       }
     }
@@ -2660,11 +2672,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     auto *Thread = Frame ? Frame->Thread : nullptr;
     uint64_t crsp = Frame ? Frame->State.callret_sp : 0;
     uint64_t crbase = Thread ? reinterpret_cast<uint64_t>(Thread->CallRetStackBase) : 0;
-    uint64_t crend = crbase + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+    uint64_t crend = crbase + FEXCore::Core::CallRetStackBytes();
     if (crbase != 0 && (crsp < crbase || crsp >= crend)) {
       static volatile uint32_t oob_cnt = 0;
       uint32_t n = __sync_add_and_fetch(&oob_cnt, 1);
-      uint64_t default_loc = crbase + FEXCore::Core::InternalThreadState::CALLRET_DEFAULT_OFFSET;
+      uint64_t default_loc = crbase + FEXCore::Core::CallRetDefaultOffset();
       const char *kind = (crsp < crbase) ? "UNDERFLOW" : "OVERFLOW";
       if (n <= 16) {
         LogMan::Msg::EFmt("[CALLRET_OOB #{}] {} callret_sp=0x{:x}  "

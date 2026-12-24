@@ -39,6 +39,13 @@ namespace FEXCore::SHMStats {
 struct ThreadStats;
 };
 
+// fex-callret-small. From the BCD fork by thebcd69 (tools/patch-fex-ios-callret-small.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+// Opt-in: env.MADEIRA_FEX_CALLRET_RESERVE_KB. Defined in FEXCore Arm64Emitter.cpp, set by ARM64EC/Module.cpp
+// (MADEIRA_FEX_CALLRET_RESERVE_KB). See CallRetStackBytes below.
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern "C" uint32_t IosCallRetReserveBytes;
+#endif
+
 namespace FEXCore::Core {
 
 // Special-purpose replacement for std::unique_ptr to allow InternalThreadState to be standard layout.
@@ -182,5 +189,28 @@ static_assert(
 // see the ⛔ note above for why a smaller clear is a regression, not an optimisation.
 // Site must be one of the literals in Core.cpp's CallRetSiteNames[] to be counted.
 void ResetCallRetStack(InternalThreadState* Thread, const char* Site);
+
+// fex-callret-small: the size of every thread's
+// call-ret region in this process, guard pages excluded. With the shadow stack elided
+// (IosCallRetStackElided) the JIT neither reads nor writes the region, so MADEIRA_FEX_CALLRET_RESERVE_KB
+// may make it small; ARM64EC/Module.cpp sets IosCallRetReserveBytes once, before InitCore and the first
+// thread, and never changes it. 0 (the default) is CALLRET_STACK_SIZE and CALLRET_DEFAULT_OFFSET.
+inline size_t CallRetStackBytes() {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (IosCallRetReserveBytes) {
+    return IosCallRetReserveBytes;
+  }
+#endif
+  return InternalThreadState::CALLRET_STACK_SIZE;
+}
+
+inline size_t CallRetDefaultOffset() {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (IosCallRetReserveBytes) {
+    return IosCallRetReserveBytes / 2;
+  }
+#endif
+  return InternalThreadState::CALLRET_DEFAULT_OFFSET;
+}
 
 } // namespace FEXCore::Core

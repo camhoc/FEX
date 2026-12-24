@@ -20,6 +20,33 @@ class Context;
 }
 
 namespace FEX::Windows {
+// Madeira tracker-own-heap. A list that grows under IntervalsLock must not take its memory from the program's own
+// heap: a thread inside that heap's lock waits for IntervalsLock (its free or commit is reported to this tracker), so
+// both wait for ever. Path of Exile 2, 235: "main process heap section ... blocked by 0110" while 0110 waits here.
+// FEX's own allocator is safe: its memory calls come back on the same thread and are skipped (HeldByThisThread).
+// Off: MADEIRA_FEX_TRACKER_OWN_HEAP=0. The answer is read once and never changes, so memory goes back where it came from.
+bool TrackerOwnHeap();
+
+template<typename T>
+struct TrackerAlloc {
+  using value_type = T;
+  TrackerAlloc() noexcept = default;
+  template<typename U>
+  TrackerAlloc(const TrackerAlloc<U>&) noexcept {}
+  T* allocate(std::size_t N) {
+    return TrackerOwnHeap() ? fextl::FEXAlloc<T> {}.allocate(N) : std::allocator<T> {}.allocate(N);
+  }
+  void deallocate(T* Ptr, std::size_t N) noexcept {
+    TrackerOwnHeap() ? fextl::FEXAlloc<T> {}.deallocate(Ptr, N) : std::allocator<T> {}.deallocate(Ptr, N);
+  }
+  template<typename U>
+  bool operator==(const TrackerAlloc<U>&) const noexcept {
+    return true;
+  }
+};
+template<typename T>
+using TrackerVector = std::vector<T, TrackerAlloc<T>>;
+
 /**
  * @brief Handles SMC and regular code invalidation
  */
@@ -189,10 +216,10 @@ private:
 
   // MADEIRA fex-free-before: what BeginFree stopped tracking, by the freeing thread. Protected by IntervalsLock
   struct FreeingRange {
-    using Intervals = std::vector<FEXCore::IntervalList<uint64_t>::Interval>;
+    using Intervals = TrackerVector<FEXCore::IntervalList<uint64_t>::Interval>;
     Intervals X, RWX;
   };
-  std::unordered_map<DWORD, FreeingRange> FreeingRanges;
+  std::unordered_map<DWORD, FreeingRange, std::hash<DWORD>, std::equal_to<DWORD>, TrackerAlloc<std::pair<const DWORD, FreeingRange>>> FreeingRanges;
 
   struct SectionView {
     uint64_t Base;
@@ -201,7 +228,7 @@ private:
     uint64_t Group;
     bool Shared;
   };
-  std::vector<SectionView> SectionViews;          // Protected by IntervalsLock
+  TrackerVector<SectionView> SectionViews;        // Protected by IntervalsLock
   uint64_t NextSectionGroup {1};                  // Protected by IntervalsLock
   std::atomic<uint32_t> SharedSectionViewCount {0}; // fast path for IsSharedSectionPage
   void RecountSharedSectionViewsLocked();
