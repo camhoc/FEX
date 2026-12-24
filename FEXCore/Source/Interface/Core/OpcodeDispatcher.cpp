@@ -4348,7 +4348,20 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
 #if defined(FEX_IOS_HOST) && defined(_WIN32)
 }  // namespace FEXCore::IR
 extern "C" int IosSubfloorWindowForCode(uint64_t Rip, uint64_t* Low, uint64_t* Size, uint64_t* Real);
+extern "C" uint64_t IosSubfloorToReal(uint64_t Addr);
 namespace FEXCore::IR {
+/* madeira [kuser-inline] (env MADEIRA_FEX_KUSER_INLINE = 1 turns it on). kuser-rebase only sees reads of 0x7ffe0000 whose
+ * address is written in the instruction. Copy protection keeps it in a register, so every such read is a Mach exception
+ * (6 million in one start of SHINOBI). With this on every load tests its address in line, as ml1057 does for low images. */
+static bool MadeiraKuserInline() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_FEX_KUSER_INLINE");
+    const bool V = E && E[0] == '1' && E[1] == '\0';
+    if (V) LogMan::Msg::EFmt("[kuser-inline] on: loads test for the shared system data page in line");
+    return V;
+  }();
+  return On;
+}
 #endif
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
@@ -4357,8 +4370,21 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
   {
     uint64_t Low = 0, Sz = 0, Real = 0;
     IosXl.On = false;
-    if (IosSubfloorWindowForCode(RIP, &Low, &Sz, &Real) && Sz && Sz < (1ull << 40)) {
-      IosXl.On = true; IosXl.Low = Low; IosXl.Size = Sz; IosXl.Delta = Real - Low;
+    // madeira [fex-cache-rebase]: a saved block (disk cache) may run in a later launch, where the image is mapped
+    // somewhere else: Real can't be baked in. env.MADEIRA_FEX_CACHE_NO_REBASE = 0: baked in, as before.
+    static int NoRebase = -1;
+    if (NoRebase < 0) {
+      const char* Env = getenv("MADEIRA_FEX_CACHE_NO_REBASE");
+      NoRebase = !(Env && Env[0] == '0');
+    }
+    if (!(NoRebase && CTX->RequiresRelocatableConstants()) && IosSubfloorWindowForCode(RIP, &Low, &Sz, &Real) && Sz && Sz < (1ull << 40)) {
+      IosXl.On = true; IosXl.LoadsOnly = false; IosXl.Low = Low; IosXl.Size = Sz; IosXl.Delta = Real - Low;
+    } else if (_Is64BitMode && MadeiraKuserInline() && !CTX->RequiresRelocatableConstants()) {
+      Low = 0x7ffe0000ull;
+      Real = IosSubfloorToReal(Low);
+      if (Real != Low) {
+        IosXl.On = IosXl.LoadsOnly = true; IosXl.Low = Low; IosXl.Size = 0x1000; IosXl.Delta = Real - Low;
+      }
     }
   }
 #endif

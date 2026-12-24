@@ -996,6 +996,11 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
       ".seh_endproc;");
 }
 
+// madeira [fex-smc-16k]: how much around a trapped code write may hold the running block for the write to count as one to
+// itself. HandleRWXAccessViolation releases the write trap of the whole 16 KB host page (MADEIRA_TRAP_PAGE_SIZE), so a
+// block that lies anywhere in it would never see its next writes to itself.
+// env.MADEIRA_FEX_SMC_16K = 1: 16 KB; unset or 0: 4 KB, as before.
+static uint64_t IosSmcTrapPageSize = FEXCore::Utils::FEX_PAGE_SIZE;
 // ml-er11: IsHotSMCCodePage answers from the tracker. Set once in BTCpuProcessInit, where getenv is safe.
 // MADEIRA_WOW_HOT_SMC_CHECK=0 keeps the old answer (never hot).
 static bool MadeiraWowHotSmcCheck = true;
@@ -1583,6 +1588,9 @@ void BTCpuProcessInit() {
     const char* Check = getenv("MADEIRA_WOW_HOT_SMC_CHECK"); // ml-er11
     MadeiraWowHotSmcCheck = !(Check && Check[0] == '0' && Check[1] == '\0');
     LogMan::Msg::EFmt("[smc-hot] ml-er11 wow64: per-instruction check of hot pages {}", MadeiraWowHotSmcCheck ? "on" : "off (MADEIRA_WOW_HOT_SMC_CHECK=0)");
+  }
+  if (const char* SmcEnv = getenv("MADEIRA_FEX_SMC_16K")) { // madeira [fex-smc-16k]
+    IosSmcTrapPageSize = SmcEnv[0] == '1' ? 0x4000 : FEXCore::Utils::FEX_PAGE_SIZE;
   }
   ImageTracker.emplace(*CTX, false);
 
@@ -2329,7 +2337,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
         // needs the fault address in the guest namespace - unlike everything else on this path.
         const auto GuestFaultAddress = GuestWindow::ToGuestIfInWindow(FaultAddress);
         if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-            CTX->IsAddressInCurrentBlock(Thread, GuestFaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+            CTX->IsAddressInCurrentBlock(Thread, GuestFaultAddress & ~(IosSmcTrapPageSize - 1), IosSmcTrapPageSize)) {
           Context::ReconstructThreadState(TLS, Context);
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);

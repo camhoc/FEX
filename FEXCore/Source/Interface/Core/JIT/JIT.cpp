@@ -646,11 +646,29 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
   ExpectedKnownCallMarkerEmit.adr(TMP1, KnownCallMarkerImm);
 
+  static int LinkRecheck = -1;
+  if (LinkRecheck < 0) {
+    const char* Env = getenv("MADEIRA_FEX_LINK_RECHECK");
+    LinkRecheck = Env && Env[0] == '1';
+  }
+
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // madeira [fex-link-recheck]: the locks were dropped since HostCode was looked up or compiled. If the guest code was
+  // invalidated in between, its links are already severed, and a link made now would stay on the old translation: run
+  // that once, unlinked. env.MADEIRA_FEX_LINK_RECHECK = 1 turns it on; unset or 0: linked unseen, as before.
+  if (LinkRecheck) {
+    const auto* Current = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
+    if (!Current) {
+      return HostCode;
+    }
+    HostCode = Current->HostCode;
+    BranchOffset = HostCode / 4 - CallerAddress / 4;
+  }
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.

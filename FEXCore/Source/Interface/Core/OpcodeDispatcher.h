@@ -2736,6 +2736,7 @@ private:
    * fault into the old emulation, so partial coverage is slower, never wrong. */
   struct {
     bool On {false};
+    bool LoadsOnly {false};   // [kuser-inline]: a write there must still fail at the guest's own address
     uint64_t Low {0}, Size {0}, Delta {0};
   } IosXl;
   Ref IosXlate(Ref EA) {
@@ -2782,7 +2783,7 @@ private:
   }
 
   Ref _StoreMemAutoTSO(RegClass Class, OpSize Size, Ref Addr, Ref Value, OpSize Align = OpSize::i8Bit) {
-    Addr = IosXlate(Addr);
+    if (!IosXl.LoadsOnly) Addr = IosXlate(Addr);
     if (IsTSOEnabled(Class)) {
       return _StoreMemTSO(Class, Size, Value, Addr, Invalid(), Align, MemOffsetType::SXTX, 1);
     } else {
@@ -2884,7 +2885,7 @@ private:
 
   Ref _StoreMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, Ref Value, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
-    if (IosXl.On) {   // ml1057
+    if (IosXl.On && !IosXl.LoadsOnly) {   // ml1057
       Ref EA = IosXlate(LoadEffectiveAddress(this, A, GetGPROpSize(), true));
       return AtomicTSO ? _StoreMemTSO(Class, Size, Value, EA, Invalid(), Align, MemOffsetType::SXTX, 1)
                        : _StoreMem(Class, Size, Value, EA, Invalid(), Align, MemOffsetType::SXTX, 1);

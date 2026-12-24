@@ -1939,6 +1939,11 @@ static bool IosSmcStoreFastPath(FEXCore::Core::InternalThreadState* Thread, ARM6
   if ((Instr & IosStrImmMask) == IosStrImmInst) {
     return true;  // no handler family matches: it declines, Pc unchanged
   }
+  // STR/STRB/STRH Rt, [Xn], #simm9 and [Xn, #simm9]! (rep stos/movs: strb w13, [x11], #1 = 0x3800156D) and STP/STNP Wt/Xt:
+  // no handler family matches these either. They only took the backpatch lock and printed "Unhandled JIT SIGBUS".
+  if ((Instr & 0x3FE0'0400) == 0x3800'0400 || (Instr & 0x3E40'0000) == 0x2800'0000) {
+    return true;
+  }
   // Plain SIMD stores (all have V=1, L=0; never atomic/exclusive): decline without entering HandleUnalignedAccess/BP lock.
   // MADEIRA fex-smc-crosspage part 2 (nxrlki FEX 0003): only with MADEIRA_FEX_SMC_SIMD_FASTPATH=1.
   if (IosSmcSimdFastPath && ((Instr & 0x3F40'0000u) == 0x3D00'0000u ||  // SIMD STR Bt/Ht/St/Dt/Qt, [Xn, #uimm12]
@@ -1982,6 +1987,11 @@ extern "C" const uint64_t IosGuestBranchTraceLayout[3] = {
 static bool IosFreeBefore = false;
 
 // fex-ec-teardown-ctx (ported from BCD 0.1.1023 tools/patch-fex-ios-ec-teardown-ctx.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in). env.MADEIRA_FEX_EC_TEARDOWN_CTX = 1 turns it on; unset or 0: off.
+// madeira [fex-smc-16k]: how much around a trapped code write may hold the running block for the write to count as one to
+// itself. HandleRWXAccessViolation releases the write trap of the whole 16 KB host page (MADEIRA_TRAP_PAGE_SIZE), so a
+// block that lies anywhere in it would never see its next writes to itself.
+// env.MADEIRA_FEX_SMC_16K = 1: 16 KB; unset or 0: 4 KB, as before.
+static uint64_t IosSmcTrapPageSize = FEXCore::Utils::FEX_PAGE_SIZE;
 static bool IosEcTeardownCtx = false;
 // fex-threadterm-clear-area (ported from BCD 0.1.1023 tools/patch-fex-ios-threadterm-clear-area.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21: opt-in). env.MADEIRA_FEX_THREADTERM_CLEAR_AREA = 1 turns it on; unset or 0: off.
 static bool IosThreadTermClearArea = false;
@@ -2053,6 +2063,10 @@ NTSTATUS ProcessInit() {
     {
       const char* E = getenv("MADEIRA_FEX_THREADLIST_LOCK"); // madeira [fex-threadlist-lock]
       IosThreadListLock = E && E[0] == '1';
+    }
+    {
+      const char* E = getenv("MADEIRA_FEX_SMC_16K"); // madeira [fex-smc-16k]
+      IosSmcTrapPageSize = E && E[0] == '1' ? 0x4000 : FEXCore::Utils::FEX_PAGE_SIZE;
     }
     {
       const char* E = getenv("MADEIRA_FEX_FLUSH_SELFSHARED"); // madeira [fex-flush-selfshared]
@@ -2779,7 +2793,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       // MADEIRA: a hot page was not invalidated, and the blocks compiled from it check their own code, so
       // its writes never need the inline single step.
       if (!SmcHotPage && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & ~(IosSmcTrapPageSize - 1), IosSmcTrapPageSize)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
         // MADEIRA: one line per fault flooded the log (a data write next to its code faults thousands of
@@ -3648,22 +3662,47 @@ extern "C" uint32_t BTCpu64IosGuestContext(void* Teb, ARM64_NT_CONTEXT* Context,
       !IosGcRead(StateAddr + offsetof(FEXCore::Core::CPUState, flags), &Flags)) {
     return 0;
   }
+  /* madeira [getctx-x18]: no block for this host pc (a block's first instructions, the dispatcher, FEX's own code). The
+   * native Sp is then this thread's emulator stack, which lies outside its x64 stack: Unity's collector takes
+   * stack base - Rsp, gets a huge number and never collects by itself again. Hand out the guest RSP instead: x23 while the
+   * JIT holds it, State.gregs once FEX saved it. The lower one that lies in the thread's stack never hides a live frame. */
+  auto RspOnly = [&]() -> uint32_t {
+    uint64_t Base = 0, Limit = 0, EmuBase = 0, EmuLimit = 0;
+    if (!IosGcRead(TebAddr + 0x8, &Base) || !IosGcRead(TebAddr + 0x10, &Limit) ||
+        !IosGcRead(Area + offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorStackBase), &EmuBase) ||
+        !IosGcRead(Area + offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorStackLimit), &EmuLimit) || Context->Sp < EmuLimit ||
+        Context->Sp > EmuBase) {
+      return 0;
+    }
+    uint64_t Rsp = 0;
+    const uint64_t Candidates[2] = {Context->X23, Gregs[FEXCore::X86State::REG_RSP]};
+    for (const uint64_t Candidate : Candidates) {
+      if (Candidate >= Limit && Candidate < Base && (!Rsp || Candidate < Rsp)) {
+        Rsp = Candidate;
+      }
+    }
+    if (!Rsp) {
+      return 0;
+    }
+    Context->Sp = Rsp;
+    return 1;
+  };
   // The block must be readable and contain the host pc before ios_fex_rip_from_hostpc walks it.
   uint32_t OffsetToTail = 0;
   uint64_t BlockSize = 0;
   if (!IosGcRead(BlockBegin, &OffsetToTail) || !IosGcRead(BlockBegin + OffsetToTail, &BlockSize) ||
       Context->Pc < BlockBegin || Context->Pc >= BlockBegin + BlockSize) {
-    return 0;
+    return RspOnly();
   }
   {
     uint8_t Probe[1];
     if (!IosGcRead(BlockBegin + BlockSize - 1, &Probe)) {
-      return 0;
+      return RspOnly();
     }
   }
   const uint64_t Rip = ios_fex_rip_from_hostpc(BlockBegin, Context->Pc);
   if (!Rip) {
-    return 0;
+    return RspOnly();
   }
 
   // Flags of the snapshot, computed here (no write to the target).
