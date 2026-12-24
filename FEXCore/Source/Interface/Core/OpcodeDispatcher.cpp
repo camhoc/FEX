@@ -5090,8 +5090,10 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
   (void)MadeiraX87Flags(); // madeira [x87-flags]: read the switch (and log it) at thread init, not at the first x87 status op
 }
 
-void OpDispatchBuilder::ResetWorkingList() {
-  IREmitter::ReownOrClaimBuffer();
+bool OpDispatchBuilder::ResetWorkingList() {
+  if (!IREmitter::ReownOrClaimBuffer()) { // madeira [fex-pool-null]
+    return false;
+  }
 
   JumpTargets.clear();
   BlockSetRIP = false;
@@ -5100,6 +5102,7 @@ void OpDispatchBuilder::ResetWorkingList() {
   CurrentCodeBlock = nullptr;
   RegCache.Written = 0;
   RegCache.Cached = 0;
+  return true;
 }
 
 void OpDispatchBuilder::UnhandledOp(OpcodeArgs) {

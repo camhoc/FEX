@@ -1077,8 +1077,32 @@ static bool IosMbFaultRipEnabled() {
   return Enabled;
 }
 
+// madeira [fex-restart-safe] rev=1: EmitJITCode starts over through LongJump when a block does not fit its buffer or a branch
+// does not reach. SetJump was not marked returns_twice, so the compiler reused a stack slot across the restart: in the shipped
+// 0.2.234 xtajit64.dll the slot that holds IR is overwritten with the end of the pending jump thunk list, and a restart after
+// that would compile from a wrong pointer. env.MADEIRA_FEX_RESTART_SAFE = 1 uses the copy built around SetJumpReturnsTwice.
+// Unset or 0: the copy built around plain SetJump, as before.
+static bool FexRestartSafeEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_RESTART_SAFE");
+    const bool On = Env && Env[0] == '1' && Env[1] == '\0';
+    if (On) {
+      LogMan::Msg::IFmt("[fex-restart-safe] rev=1 on: code emission restarts keep their locals (MADEIRA_FEX_RESTART_SAFE)");
+    }
+    return On;
+  }();
+  return Enabled;
+}
+
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+  return FexRestartSafeEnabled() ? EmitJITCodeImpl<true>(Entry, Size, SingleInst, IR, DebugData, CheckTF) :
+                                   EmitJITCodeImpl<false>(Entry, Size, SingleInst, IR, DebugData, CheckTF);
+}
+
+template<bool RestartSafe>
+CPUBackend::CompiledCode Arm64JITCore::EmitJITCodeImpl(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                       FEXCore::Core::DebugData* DebugData, bool CheckTF) {
   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
 
   const auto PrevNumAllocations = Relocations.size();
@@ -1091,7 +1115,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
-  switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
+  uint64_t Restart;
+  if constexpr (RestartSafe) {
+    Restart = FEXCore::UncheckedLongJump::SetJumpReturnsTwice(ThreadState->RestartJump);
+  } else {
+    Restart = FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump);
+  }
+  switch (static_cast<RestartOptions::Control>(Restart)) {
   case RestartOptions::Control::Incoming:
     // Nothing
     break;
@@ -1137,6 +1167,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   // JIT output is first written to a temporary buffer and later relocated to the CodeBuffer.
   // This minimizes lock contention of CodeBufferWriteMutex.
   auto TempCodeBufferInfo = TempCodeBufferAllocator.ReownOrClaimBufferWithSize(DesiredBufferRange);
+  if (!TempCodeBufferInfo.Ptr && FEXCore::Utils::PoolNullGuardEnabled()) { // madeira [fex-pool-null]: no code, CompileBlock returns 0
+    return {};
+  }
   auto TempCodeBuffer = TempCodeBufferInfo.Ptr;
   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
 

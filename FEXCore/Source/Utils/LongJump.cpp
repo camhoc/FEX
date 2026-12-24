@@ -37,6 +37,12 @@ FEX_DEFAULT_VISIBILITY FEX_NAKED uint64_t SetJump(JumpBuf& Buffer) {
                    : "memory");
 }
 
+// madeira [fex-restart-safe]: a plain branch, so the link register and the stack SetJump saves are the caller's.
+[[nodiscard]]
+FEX_DEFAULT_VISIBILITY FEX_NAKED uint64_t SetJumpReturnsTwice(JumpBuf& Buffer) {
+  __asm volatile("b %0" ::"S"(&SetJump));
+}
+
 [[noreturn]]
 FEX_DEFAULT_VISIBILITY FEX_NAKED void LongJump(const JumpBuf& Buffer, uint64_t Value) {
   __asm volatile(R"(
@@ -110,6 +116,12 @@ FEX_DEFAULT_VISIBILITY FEX_NAKED uint64_t SetJump(JumpBuf& Buffer) {
     .att_syntax prefix;
     )" ::
                    : "memory");
+}
+
+// madeira [fex-restart-safe]: a plain branch, so the return address and the stack SetJump saves are the caller's.
+[[nodiscard]]
+FEX_DEFAULT_VISIBILITY FEX_NAKED uint64_t SetJumpReturnsTwice(JumpBuf& Buffer) {
+  __asm volatile("jmp %P0" ::"i"(&SetJump));
 }
 
 [[noreturn]]

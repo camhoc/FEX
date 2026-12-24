@@ -1224,7 +1224,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     return {};
   }
 
-  Thread->OpDispatcher->ResetWorkingList();
+  if (!Thread->OpDispatcher->ResetWorkingList()) {
+    // madeira [fex-pool-null]: no IR buffer. Release the decoder's buffer too; CompileBlock then returns 0, as for [ir-null] above.
+    Thread->FrontendDecoder->DelayedDisownBuffer();
+    return {};
+  }
 
   uint64_t TotalInstructions {0};
   uint64_t TotalInstructionsLength {0};
@@ -3138,7 +3142,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // iOS-Madeira: cache miss reached — count as true compile.
   __sync_add_and_fetch(&g_cb_real_compiles, 1);
 
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+  if (!Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst)) { // madeira [fex-pool-null]
+    return 0;
+  }
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
@@ -3365,7 +3371,9 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
 
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
+  if (!Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1)) { // madeira [fex-pool-null]
+    return 0;
+  }
   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
   if (CodePtr == nullptr) {

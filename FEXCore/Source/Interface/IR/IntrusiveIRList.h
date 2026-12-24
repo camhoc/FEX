@@ -120,9 +120,15 @@ public:
   DualIntrusiveAllocatorThreadPool(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, size_t Size)
     : DualIntrusiveAllocator {Size}
     , PoolObject {ThreadAllocator, Size * 2} {}
-  void ReownOrClaimBuffer() {
+  // madeira [fex-pool-null]: false when no buffer could be allocated
+  bool ReownOrClaimBuffer() {
     Data = PoolObject.ReownOrClaimBuffer();
+    if (!Data && FEXCore::Utils::PoolNullGuardEnabled()) {
+      List = 0;
+      return false;
+    }
     List = Data + MemorySize;
+    return true;
   }
 
   void DelayedDisownBuffer() {

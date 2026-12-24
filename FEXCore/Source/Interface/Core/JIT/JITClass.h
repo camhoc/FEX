@@ -53,6 +53,10 @@ public:
   [[nodiscard]]
   CPUBackend::CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                        FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+  // madeira [fex-restart-safe]: the body, built with and without returns_twice on SetJump (JIT.cpp).
+  template<bool RestartSafe>
+  CPUBackend::CompiledCode EmitJITCodeImpl(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                           FEXCore::Core::DebugData* DebugData, bool CheckTF);
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
