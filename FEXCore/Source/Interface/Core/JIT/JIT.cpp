@@ -822,7 +822,7 @@ void Arm64JITCore::ClearCache() {
   auto PrevCodeBuffer = CurrentCodeBuffer;
   auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
 
-  auto CodeBuffer = AcquireNewSharedCodeBuffer();
+  auto CodeBuffer = AcquireNewSharedCodeBuffer(PrevCodeBuffer.get());
   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
 }
 

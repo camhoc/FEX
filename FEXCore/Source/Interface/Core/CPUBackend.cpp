@@ -379,9 +379,41 @@ namespace CPU {
   } // namespace
 #endif
 
-  auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
+#ifdef FEX_IOS_HOST
+  /* madeira [codebuf-once] rev=codebuf-once-1, env MADEIRA_FEX_CODEBUF_ONCE = 1 (opt-in).
+   *
+   * Threads that find the shared code buffer full queue on its lookup lock in ClearCache(). The first one starts a new
+   * buffer; every later one then started another, although the first one's was new and empty (upstream does the same).
+   * Black Ops III (0.3.13, iPhone18,2), loading a map with a small JIT pool: thread 1B4 took the last 16 MB
+   * ("[gen] alloc#23"), thread 134 asked again at once and got nothing down to 1 MB, "EXEC ALLOC FAILED even at 0x100000 -
+   * JIT pool exhausted". With the switch, a thread whose full buffer is no longer the latest moves to the latest one.
+   * The caller holds the full buffer's lookup lock, so only one thread can replace it. */
+  static bool IosCodeBufferOnce() {
+    static const bool On = [] {
+      const char* E = getenv("MADEIRA_FEX_CODEBUF_ONCE");
+      return E && E[0] == '1' && E[1] == '\0';
+    }();
+    return On;
+  }
+#endif
+
+  auto CPUBackend::AcquireNewSharedCodeBuffer([[maybe_unused]] const CodeBuffer* Full) -> CodeBuffer* {
 #ifdef FEX_IOS_HOST
     IosMigrateLockGuard g {IosMigrateLock};
+    if (IosCodeBufferOnce()) {
+      // Compared with the buffer that was full, not with CurrentCodeBuffer: the sweep may have moved this thread already.
+      if (auto Latest = SharedCodeBuffers.GetLatest(); Latest.get() != Full) {
+        static std::atomic<int> LogCount {0};
+        if (LogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
+          LogMan::Msg::EFmt("[codebuf-once] rev=codebuf-once-1 another thread already replaced the full buffer: using its 0x{:x} one",
+                            Latest->TotalAllocationSize());
+        }
+        if (CurrentCodeBuffer != Latest) {
+          RegisterForSignalHandler(std::exchange(CurrentCodeBuffer, Latest));
+        }
+        return CurrentCodeBuffer.get();
+      }
+    }
 #endif
     auto PrevCodeBuffer = CurrentCodeBuffer;
 

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdint.h>
 
 // This file adds a pass to process X87 stack instructions.
@@ -43,6 +44,15 @@ template<typename T>
 static void DeriveOp(Ref& RefV, IROps NewOp, IREmitter::IRPair<T> Expr) {
   Expr.first->Header.Op = NewOp;
   RefV = Expr;
+}
+
+// madeira [x87-i64-blocks]: MADEIRA_FEX_X87_I64_BLOCKS=0 forgets a FILD m64's integer at the end of its block, as before.
+static bool Int64AcrossBlocks() {
+  static const bool On = [] {
+    const char* Env = getenv("MADEIRA_FEX_X87_I64_BLOCKS");
+    return !(Env && Env[0] == '0');
+  }();
+  return On;
 }
 
 enum class StackSlot { UNUSED, INVALID, VALID };
@@ -156,6 +166,8 @@ public:
     , GPROpSize(GPROpSize) {
     FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
     ReducedPrecisionMode = ReducedPrecision;
+    // 32-bit programs only: ARM64EC keeps 16 bits of a register slot's upper half in the thread context.
+    KeepInt64InSlot = ReducedPrecisionMode && GPROpSize == OpSize::i32Bit && Int64AcrossBlocks();
   }
   void Run(IREmitter* Emit) override;
 
@@ -163,6 +175,7 @@ private:
   const FEXCore::HostFeatures& Features;
   const OpSize GPROpSize;
   bool ReducedPrecisionMode;
+  bool KeepInt64InSlot;
   FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
 
   // Helpers
@@ -358,7 +371,9 @@ private:
   std::array<Ref, 8> TopOffsetCache {};
   std::array<Ref, 8> TopOffsetAddressCache {};
   std::array<Ref, 8> TopValueCache {};
-  // Reduced precision: exact FILD m64 integer while its source is known in this block.
+  // Reduced precision: exact FILD m64 integer while its source is known in this block. With KeepInt64InSlot the
+  // flush also stores it in the upper half of the register's 16-byte context slot, beside the double, so that a
+  // FIST m64 in a later block can find it.
   std::array<Ref, 8> TopInt64Cache {};
   std::array<StackSlot, 8> TopValidCache {};
 
@@ -647,8 +662,14 @@ void X87StackOptimization::FlushCachedRegs() {
     if (FlushValuesPending[i]) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
       // Host-addressed, see LoadStackValueAtOffset_Slow.
-      IREmit->_StoreMemHostFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
-                               MemOffsetType::SXTX, 1);
+      if (KeepInt64InSlot && TopInt64Cache[i]) {
+        Ref Pair = IREmit->_VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 0, TopValueCache[i], TopInt64Cache[i]);
+        IREmit->_StoreMemHostFPR(OpSize::i128Bit, Pair, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), OpSize::i128Bit,
+                                 MemOffsetType::SXTX, 1);
+      } else {
+        IREmit->_StoreMemHostFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
+                                 MemOffsetType::SXTX, 1);
+      }
       // store
       FlushValuesPending[i] = false;
     }
@@ -1043,6 +1064,17 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         } else if (TopInt64Cache[0]) {
           // Pushed by a FILD m64 earlier in this block's slow path.
           Result = TopInt64Cache[0];
+        } else if (KeepInt64InSlot && !FlushValuesPending[0]) {
+          // Unchanged since the block began: an earlier block may have left a FILD m64's integer in the upper half
+          // of the slot (Delphi's Move loads 8 bytes before a loop and stores them after it). The upper half may
+          // also be old, so it is used only when it converts to the double on the stack: then it is the FILD's
+          // integer, or for a value of 2^53 or more an integer that rounds to the same double.
+          Ref Value = LoadStackValueAtOffset_Slow(0);
+          Ref Int64Value = IREmit->_LoadMemHostGPR(OpSize::i64Bit, GetOffsetTopAddressWithCache_Slow(0),
+                                                   IREmit->_InlineConstant(MMBaseOffset() + 8), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+          Ref Int64AsDouble = IREmit->_Float_FromGPR_S(OpSize::i64Bit, OpSize::i64Bit, Int64Value);
+          Ref Same = IREmit->_VFCMPEQ(OpSize::i64Bit, OpSize::i64Bit, Int64AsDouble, Value);
+          Result = IREmit->_VBSL(OpSize::i64Bit, Same, IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Int64Value), Result);
         }
 
         IREmit->ReplaceUsesWithAfter(CodeNode, Result, CodeNode);
