@@ -4362,6 +4362,59 @@ static bool MadeiraKuserInline() {
   }();
   return On;
 }
+
+/* madeira [kuser-hot] (env MADEIRA_FEX_KUSER_INLINE = 2). The same in-line test, only in code that is known to read that page
+ * through a register: ntdll counts the exceptions per guest code page, Module.cpp takes a page that passed the limit, adds it
+ * here and drops its translations, and what is translated from it afterwards has the test. All other code stays as it was.
+ * Pages are only ever added. Lock-free: an open hash table of page addresses, 0 = free. */
+static constexpr uint32_t KuserHotSlots = 4096;
+static std::atomic<uint64_t> KuserHotTable[KuserHotSlots];
+static std::atomic<uint32_t> KuserHotCount {0};
+extern "C" bool MadeiraKuserHotAdd(uint64_t Address) {
+  const uint64_t Page = Address & ~0xfffull;
+  if (!Page || KuserHotCount.load(std::memory_order_relaxed) >= KuserHotSlots / 2) {
+    return false;
+  }
+  for (uint32_t i = static_cast<uint32_t>((Page >> 12) * 0x9E3779B1u);; ++i) {
+    auto& Slot = KuserHotTable[i % KuserHotSlots];
+    uint64_t Seen = 0;
+    if (Slot.compare_exchange_strong(Seen, Page, std::memory_order_acq_rel)) {
+      KuserHotCount.fetch_add(1, std::memory_order_release);
+      return true;
+    }
+    if (Seen == Page) {
+      return false;
+    }
+  }
+}
+extern "C" bool MadeiraKuserHotPage(uint64_t Address) {
+  if (!KuserHotCount.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const uint64_t Page = Address & ~0xfffull;
+  for (uint32_t i = static_cast<uint32_t>((Page >> 12) * 0x9E3779B1u);; ++i) {
+    const uint64_t Seen = KuserHotTable[i % KuserHotSlots].load(std::memory_order_acquire);
+    if (Seen == Page) {
+      return true;
+    }
+    if (!Seen) {
+      return false;
+    }
+  }
+}
+static bool MadeiraKuserHotFunction(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+  if (!KuserHotCount.load(std::memory_order_acquire)) {
+    return false;
+  }
+  for (const auto& Block : *Blocks) {
+    for (uint64_t Page = Block.Entry & ~0xfffull; Page < Block.Entry + std::max<uint64_t>(Block.Size, 1); Page += 0x1000) {
+      if (MadeiraKuserHotPage(Page)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 #endif
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
@@ -4379,7 +4432,8 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
     }
     if (!(NoRebase && CTX->RequiresRelocatableConstants()) && IosSubfloorWindowForCode(RIP, &Low, &Sz, &Real) && Sz && Sz < (1ull << 40)) {
       IosXl.On = true; IosXl.LoadsOnly = false; IosXl.Low = Low; IosXl.Size = Sz; IosXl.Delta = Real - Low;
-    } else if (_Is64BitMode && MadeiraKuserInline() && !CTX->RequiresRelocatableConstants()) {
+    } else if (_Is64BitMode && ((MadeiraKuserInline() && !CTX->RequiresRelocatableConstants()) || MadeiraKuserHotFunction(Blocks))) {
+      // [kuser-hot]: CompileBlock never saves such a block to the disk cache, so this launch's address may be baked in.
       Low = 0x7ffe0000ull;
       Real = IosSubfloorToReal(Low);
       if (Real != Low) {
@@ -5333,6 +5387,12 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
           }
           return;
         }
+      } else if (Literal == 0x81) {
+        static std::atomic<unsigned> OffSaid {0}; // off-fix-signs, log only
+        if (OffSaid.fetch_add(1, std::memory_order_relaxed) < 2) {
+          LogMan::Msg::EFmt("[off-fix] this 32-bit program reads the clock with int 0x81 and is stopped for it (env.MADEIRA_FEX_WOW64_INT81 = 1 "
+                            "answers it)");
+        }
       }
     }
 
@@ -5558,6 +5618,14 @@ static bool MadeiraZen2Ops() {
   return Mode == 1;
 }
 
+// off-fix-signs, log only: the program holds one of the three opcodes and the switch is off.
+static void MadeiraZen2Sign(const char* Name) {
+  static std::atomic<unsigned> OffSaid {0};
+  if (OffSaid.fetch_add(1, std::memory_order_relaxed) < 2) {
+    LogMan::Msg::EFmt("[off-fix] the program uses the processor instruction {} and is stopped for it (env.MADEIRA_FEX_ZEN2_OPS = 1 runs it)", Name);
+  }
+}
+
 // iOS-Madeira: MONITORX (0F 01 FA) / MWAITX (0F 01 FB), AMD's user-mode monitor/wait, which a
 // Zen 2 console-style title spins on in its wait loops whatever CPUID says. Without them every
 // pass of such a loop raised an illegal instruction for the host to emulate.
@@ -5566,6 +5634,7 @@ static bool MadeiraZen2Ops() {
 // touches flags.
 void OpDispatchBuilder::MonitorXOp(OpcodeArgs) {
   if (!MadeiraZen2Ops()) {
+    MadeiraZen2Sign("MONITORX");
     InvalidOp(Op);
     return;
   }
@@ -5573,6 +5642,7 @@ void OpDispatchBuilder::MonitorXOp(OpcodeArgs) {
 
 void OpDispatchBuilder::MWaitXOp(OpcodeArgs) {
   if (!MadeiraZen2Ops()) {
+    MadeiraZen2Sign("MWAITX");
     InvalidOp(Op);
     return;
   }
@@ -5584,6 +5654,7 @@ void OpDispatchBuilder::CLZeroOp(OpcodeArgs) {
   // op already walks the 64-byte line with zero stores when the host cannot DC ZVA it
   // (JIT/MemoryOps.cpp). HostFeatures.SupportsCLZERO and CPUID are left as they were.
   if (!CTX->HostFeatures.SupportsCLZERO && !MadeiraZen2Ops()) {
+    MadeiraZen2Sign("CLZERO");
     UnimplementedOp(Op);
     return;
   }

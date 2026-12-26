@@ -1859,6 +1859,10 @@ void BTCpuThreadInit() {
     const char* E = getenv("MADEIRA_FEX_THREAD_INIT_NOMEM");
     return E && E[0] == '1';
   }();
+  if (!Thread && !IosThreadInitNoMemOn) { // off-fix-signs, log only: the null read below ends the whole program
+    LogMan::Msg::EFmt("[off-fix] no room for another thread's emulator state, the program stops here (env.MADEIRA_FEX_THREAD_INIT_NOMEM = 1 "
+                      "ends only the new thread)");
+  }
   if (!Thread && IosThreadInitNoMemOn) {
     LogMan::Msg::EFmt("[wow64-tls] tid={:#x} CreateThread returned null: no room for another thread state; this thread ends "
                       "with STATUS_NO_MEMORY", GetCurrentThreadId());

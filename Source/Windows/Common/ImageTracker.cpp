@@ -197,6 +197,14 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
 
     if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
       LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+      uint64_t CoveredBytes {}; // madeira [vmeta-quiet-blocks]: how much of the image the list speaks for
+      size_t CoveredRanges {};
+      for (const auto& Range : VolatileValidRanges) {
+        CoveredBytes += Range.End - Range.Offset;
+        ++CoveredRanges;
+      }
+      LogMan::Msg::DFmt("[vmeta-cover] {:X} {}: {} KB in {} range(s) of a {} KB image", Address, ModuleName, CoveredBytes >> 10, CoveredRanges,
+                        (EndAddress - Address) >> 10);
       CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
     }
   }

@@ -77,6 +77,7 @@ extern "C" uint32_t FEX_MadeiraSectionViews; // madeira [section-views], Core.cp
 extern "C" uint32_t FEX_MadeiraJitInvalCheck; // madeira [jit-inval], Core.cpp
 extern "C" uint32_t FEX_MadeiraSmcBlock; // madeira [smc-block], Core.cpp
 extern "C" uint32_t FEX_MadeiraVmetaLoadFence; // madeira [vmeta-load-fence], Core.cpp
+extern "C" uint32_t FEX_MadeiraVmetaQuietBlocks; // madeira [vmeta-quiet-blocks], Core.cpp
 #ifdef FEX_IOS_HOST
 /* iOS JIT-pool alias resolution. Implemented in IosJitAlias.cpp (separate
  * TU because ARM64EC class-method access to the static table directly from
@@ -86,6 +87,8 @@ extern "C" uint32_t FEX_MadeiraVmetaLoadFence; // madeira [vmeta-load-fence], Co
 extern "C" uint64_t IosJitTranslate(uint64_t Addr);
 extern "C" uint64_t IosJitReverseTranslate(uint64_t Addr);
 extern "C" uint64_t IosSubfloorToReal(uint64_t Addr);   // ml951
+extern "C" bool MadeiraKuserHotAdd(uint64_t Address);     // [kuser-hot], FEXCore OpcodeDispatcher.cpp
+void MadeiraKuserHotPoll();
 extern "C" void IosJitAliasStats(int* Count, int* Live, uint64_t* Refused, uint64_t* LastRefusedJit, uint64_t* Low, uint64_t* High); // fo4-alias-miss-probe
 extern "C" uint64_t IosSubfloorToLow(uint64_t Addr);    // ml951
 extern "C" uint64_t IosSubfloorClipSize(uint64_t LowAddr, uint64_t Size);  // ml951
@@ -160,6 +163,8 @@ extern "C" __attribute__((aligned(64))) uint64_t IosXpFex[4496];
 __attribute__((aligned(64))) uint64_t IosXpFex[4496] {};
 /* Non-zero when JIT exits use ExitFunctionECJit (Module.S) instead of ExitFunctionEC; set in ProcessInit. */
 static uint32_t IosEcExitLean = 0;
+/* [ec-exit-map] With IosEcExitLean: ExitFunctionECMap instead of ExitFunctionECJit; set in ProcessInit. */
+static uint32_t IosEcExitMap = 0;
 /* Defined in Module.S and read by RetToEntryThunk: non-zero enters the JIT without testing the EC code
  * bitmap there. (Kept out of this file's data: another word here shifted a neighbour into a misaligned
  * adrp/ldr pair at link time.) */
@@ -206,6 +211,7 @@ extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
 extern void* ExitFunctionEC;
 #ifdef FEX_IOS_HOST
 extern void* ExitFunctionECJit;
+extern void* ExitFunctionECMap;
 #endif
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
@@ -1783,6 +1789,7 @@ public:
 
   void PreCompile() override {
     ProcessPendingCrossProcessEmulatorWork();
+    MadeiraKuserHotPoll();
   }
 };
 } // namespace Exception
@@ -2280,7 +2287,15 @@ NTSTATUS ProcessInit() {
     LogMan::Msg::EFmt("[smc-block] rev=smc-block-2 xtajit64 {}", FEX_MadeiraSmcBlock ? "on (MADEIRA_EC_SMC_BLOCK=1)" : "off");
     const char* VmetaFence = getenv("MADEIRA_EC_VMETA_LOAD_FENCE"); // madeira [vmeta-load-fence], default OFF
     FEX_MadeiraVmetaLoadFence = (VmetaFence && VmetaFence[0] == '1') ? 1 : 0;
+    const char* VmetaQuiet = getenv("MADEIRA_EC_VMETA_QUIET_BLOCKS"); // madeira [vmeta-quiet-blocks], default OFF
+    FEX_MadeiraVmetaQuietBlocks = (VmetaQuiet && VmetaQuiet[0] == '1') ? 1 : 0;
+    if (FEX_MadeiraVmetaQuietBlocks) {
+      // A relaxed block needs the fence between an earlier plain load and a listed load, or x86 load order is lost.
+      FEX_MadeiraVmetaLoadFence = 1;
+    }
     LogMan::Msg::EFmt("[vmeta-load-fence] rev=vmeta-load-fence-1 xtajit64 {}", FEX_MadeiraVmetaLoadFence ? "on (MADEIRA_EC_VMETA_LOAD_FENCE=1)" : "off");
+    LogMan::Msg::EFmt("[vmeta-quiet] rev=vmeta-quiet-blocks-1 xtajit64 {}",
+                      FEX_MadeiraVmetaQuietBlocks ? "on (MADEIRA_EC_VMETA_QUIET_BLOCKS=1, load fence on with it)" : "off");
     LogMan::Msg::EFmt("[section-views] rev=section-views-1 xtajit64 {}", FEX_MadeiraSectionViews ? "on" : "off (MADEIRA_EC_SECTION_VIEWS=0)");
     const char* X87Ctx = getenv("MADEIRA_EC_X87_CTX"); // madeira [x87-ctx]
     if (X87Ctx && X87Ctx[0] == '0') {
@@ -2359,6 +2374,10 @@ NTSTATUS ProcessInit() {
     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-cmp enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+    /* [ec-exit-map]: on by default; MADEIRA_FEX_EC_EXIT_MAP=0 keeps ExitFunctionECJit. */
+    const char* ExitMapOpt = getenv("MADEIRA_FEX_EC_EXIT_MAP");
+    IosEcExitMap = IosEcExitLean && !(ExitMapOpt && strcmp(ExitMapOpt, "0") == 0);
+    LogMan::Msg::IFmt("FEX: ec-exit-map-1 enabled={} (MADEIRA_FEX_EC_EXIT_MAP=0 turns it off)", IosEcExitMap != 0);
     /* madeira [fex-fast-locks]: OFF by default; MADEIRA_FEX_FAST_LOCKS=1 turns it on. Wine only, because the stubs know
      * Wine's LockCount values. The targets are found just before InitCore. */
     const char* FastLocksOpt = getenv("MADEIRA_FEX_FAST_LOCKS");
@@ -3518,6 +3537,53 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
+/* madeira [kuser-hot] (env MADEIRA_FEX_KUSER_INLINE = 2): take the guest code pages ntdll saw reading the shared system data
+ * page (0x7ffe0000) again and again, and have them translated once more, now with the in-line test (OpcodeDispatcher.cpp).
+ * ntdll's table (signal_arm64_ios.c, same process on iOS) is a count and a ring of pages; its address is in
+ * MADEIRA_KUSER_HOT_TABLE. Called before a block is compiled, with no lock held; not while an interrupted frame of this thread
+ * holds one: the pages wait for the next call. */
+void MadeiraKuserHotPoll() {
+  struct HotTable {
+    std::atomic<uint64_t> Count;
+    std::atomic<uint64_t> Page[1024];
+  };
+  static HotTable* const Table = []() -> HotTable* {
+    const char* Mode = getenv("MADEIRA_FEX_KUSER_INLINE");
+    const char* Where = getenv("MADEIRA_KUSER_HOT_TABLE");
+    if (!Mode || Mode[0] != '2' || Mode[1] || !Where) {
+      return nullptr;
+    }
+    LogMan::Msg::EFmt("[kuser-hot] rev=kuser-hot-1 on, table {} (off: MADEIRA_FEX_KUSER_INLINE = 0)", Where);
+    return reinterpret_cast<HotTable*>(strtoull(Where, nullptr, 16));
+  }();
+  static std::atomic<uint64_t> Next {Table ? Table->Count.load(std::memory_order_acquire) : 0};
+  if (!Table) {
+    return;
+  }
+  uint64_t Mine = Next.load(std::memory_order_acquire);
+  if (Mine == Table->Count.load(std::memory_order_acquire) || !InvalidationTracker || !CTX || IosFlushSelfHoldsCodeLock() ||
+      CTX->GetCodeInvalidationMutex().IosHeldExclusiveByThisThread() || FEXCore::Utils::WritePriorityMutex::IosEmissionLocksHeldBySelf()) {
+    return;
+  }
+  while (Mine < Table->Count.load(std::memory_order_acquire)) {
+    if (!Next.compare_exchange_weak(Mine, Mine + 1, std::memory_order_acq_rel)) {
+      continue; // another thread took it
+    }
+    const uint64_t Page = Table->Page[Mine % 1024].load(std::memory_order_acquire);
+    ++Mine;
+    if (!MadeiraKuserHotAdd(Page)) {
+      continue;
+    }
+    BTCpu64FlushInstructionCache(reinterpret_cast<const void*>(Page), 0x1000);
+    static std::atomic<uint32_t> Said {0};
+    const auto N = Said.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (N <= 32 || N % 64 == 0) {
+      LogMan::Msg::EFmt("[kuser-hot] #{} code page {:#x} reads the system clock page through a register: translated again with the test in line",
+                        N, Page);
+    }
+  }
+}
+
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
   if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !CurrentThreadStateOrNull()) {
     return;
@@ -4263,7 +4329,7 @@ NTSTATUS ThreadInit() {
   // ExitFunctionECJit reads the CPU area from the frame; the doorbell it reads is the frame's own
   // SuspendDoorbell, which CPUArea.Area->SuspendDoorbell points at (set below).
   Thread->CurrentFrame->IosCpuArea = reinterpret_cast<uint64_t>(CPUArea.Area);
-  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
+  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitMap ? &ExitFunctionECMap : IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
 #else
   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
 #endif

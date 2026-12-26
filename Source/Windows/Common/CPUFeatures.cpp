@@ -272,6 +272,14 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
     } else {
       LogMan::Msg::IFmt("[fex-avx] MADEIRA_FEX_AVX=2: AVX reported and emulated, AVX2 not reported");
     }
+  } else if (HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+    /* madeira [vex-unasked]: with AVX off, CPUID still says "no AVX" and games keep their SSE paths, but a VEX
+     * instruction a game runs without asking is executed instead of raising c000001d. Compilers put them into
+     * otherwise plain SSE code: a compare with predicate 0Eh only exists as vcmpps (SILENT HILL 2: c5 f8 c2 d1 0e,
+     * Unity: c4 c1 68 c2 d8 0e), and vzeroupper is left behind by string functions. Every PC such a game supports
+     * runs them. On; env.MADEIRA_FEX_VEX_UNASKED = 0 in the game's config: c000001d as before. */
+    const char* Unasked = getenv("MADEIRA_FEX_VEX_UNASKED");
+    HostFeatures.ProcessFeatures.RunsUnaskedVEX = !(Unasked && Unasked[0] == '0' && Unasked[1] == '\0');
   }
   return HostFeatures;
 #else

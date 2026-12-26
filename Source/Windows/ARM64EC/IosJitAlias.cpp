@@ -68,7 +68,8 @@ volatile int IosAliasHot = 0;
 //       through the unix-side exec-fault redirect,
 // [2] = ml990: targets that were ALREADY pool addresses and needed no
 //       translation at all (see IosAliasJitSpan below),
-// [3] = reserved.
+// [3] = ec-exit-map: table walks taken by ExitFunctionECMap (its map had no entry for the target's page).
+//       With that stub [0] and [2] grow by 64 at every 64th call of a thread.
 // Printed as `[ec-call] translated=N faulted=M inpool=P` by the ntdll-unix
 // stats reporter, which reads this array through the pool copy of this image.
 // Plain increments: a lost count under contention is cheaper than a bus-locked
@@ -139,7 +140,14 @@ volatile int IosFfsBypassEnable = 1;
  * runtime) are registered late, so oldest-first cost ~150 iterations per
  * x64->EC call at up to a million calls a second. */
 IosAliasEntry* volatile IosAliasLast = nullptr;
+/* [ec-exit-map] The entry that last answered for a target's hashed 64 KB page; ExitFunctionECMap (Module.S)
+ * reads and writes it. Pointers into IosAliasEntries or null, re-tested on every use like IosAliasLast, so
+ * a registration or a retired entry needs no invalidation here. */
+constexpr int kAliasMapSlots = 1024;
+__attribute__((aligned(64))) IosAliasEntry* volatile IosAliasMap[kAliasMapSlots] = {};
 }
+
+static_assert(kAliasMapSlots == 1024, "Module.S IOS_ALIAS_MAP_SLOT masks with 1023");
 
 static_assert(kMaxEntries == 1024, "Module.S bounds IosAliasHot with `and #0x3ff`");
 

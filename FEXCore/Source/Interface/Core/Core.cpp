@@ -173,12 +173,27 @@ uint32_t FEX_MadeiraSmcBlock = 0;
 extern "C" {
 uint32_t FEX_MadeiraVmetaLoadFence = 0;
 }
+/* madeira [vmeta-quiet-blocks]: an image with MSVC volatile metadata lists its volatile accesses and the code ranges the
+ * list covers. FEX used the list only for a block that holds a listed access; a covered block with no listed access at
+ * all fell back to full x86 ordering on every load and store. 1 = such a block runs unordered too, as the metadata says.
+ * Same spot as FEX-Emu/FEX pull request 6150 (open, by utkarshdalal), which fixes it for option-supplied ranges; FEX is
+ * MIT. Off by default; the ARM64EC frontend sets it from MADEIRA_EC_VMETA_QUIET_BLOCKS=1. */
+extern "C" {
+uint32_t FEX_MadeiraVmetaQuietBlocks = 0;
+}
+static std::atomic<uint64_t> MadeiraVmetaQuietCount {0};
+static std::atomic<uint64_t> MadeiraVmetaOutsideCount {0};
 
 #if defined(FEX_IOS_HOST) && defined(_WIN32)
 /* iOS-Madeira ml460 (#75): pool-tail sweeper, implemented by the ARM64EC
  * frontend (Module.cpp) which owns the thread registry. extern "C" so the
  * cross-layer reference has no namespace in its linkage name. */
 extern "C" void IosMaybeSweepCodeBuffers(FEXCore::Core::InternalThreadState* CallerThread);
+extern "C" bool MadeiraKuserHotPage(uint64_t Address);  // [kuser-hot], OpcodeDispatcher.cpp
+#else
+static bool MadeiraKuserHotPage(uint64_t) {
+  return false;
+}
 #endif
 
 // MADEIRA fex-codebuf-lockfix: set by the Windows front ends at process init (MADEIRA_FEX_CODEBUF_LOCKFIX=1).
@@ -1358,7 +1373,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
           InstForceTSOIt = It;
           BlockInForceTSOValidRange = true;
+        } else if (FEX_MadeiraVmetaQuietBlocks) { // madeira [vmeta-quiet-blocks]
+          BlockInForceTSOValidRange = true;
+          const uint64_t Quiet = MadeiraVmetaQuietCount.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (Quiet == 1 || Quiet == 4096 || Quiet == 65536 || Quiet == 262144) {
+            LogMan::Msg::EFmt("[vmeta-quiet] {} covered block(s) without a listed access compiled unordered, {} block(s) outside the lists kept ordered",
+                              Quiet, MadeiraVmetaOutsideCount.load(std::memory_order_relaxed));
+          }
         }
+      } else if (FEX_MadeiraVmetaQuietBlocks) {
+        MadeiraVmetaOutsideCount.fetch_add(1, std::memory_order_relaxed);
       }
 
       Thread->OpDispatcher->ResetMetadataLoadOrder(BlockInForceTSOValidRange);
@@ -1530,6 +1554,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           if (BlockInForceTSOValidRange) {
             if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
               ForceTSO = IR::ForceTSOMode::ForceEnabled;
+            } else if (FEX_MadeiraVmetaQuietBlocks && (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) {
+              ForceTSO = IR::ForceTSOMode::ForceEnabled; // madeira [vmeta-quiet-blocks]: the decoder's own forced accesses stay ordered
             } else {
               ForceTSO = IR::ForceTSOMode::ForceDisabled;
             }
@@ -3197,6 +3223,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     {
       const uint64_t T0 = IosNowNs();
       Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+      // madeira [kuser-hot]: the saved block was made without the in-line test for the shared system data page.
+      if (Hit && std::ranges::any_of(Hit->GuestPages, [](uint64_t Page) { return MadeiraKuserHotPage(Page); })) {
+        Hit.reset();
+      }
       __sync_add_and_fetch(&g_dc_hit_ns, IosNowNs() - T0);
     }
     if (Hit && !DiskCache.IsValidating()) {
@@ -3354,7 +3384,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
-    if (DiskCacheGuestCodeKey) {
+    // madeira [kuser-hot]: a block with the in-line test holds an address of this launch and is not saved.
+    const bool KuserHotBlock = std::ranges::any_of(CodePages, [](uint64_t Page) { return MadeiraKuserHotPage(Page); });
+    if (DiskCacheGuestCodeKey && !KuserHotBlock) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
@@ -3508,6 +3540,13 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
     const char* E = getenv("MADEIRA_FEX_INVAL_NULL_THREAD");
     return E && E[0] == '1';
   }();
+  if (!IosInvalNullThreadOn && (!Thread || !Thread->FrontendDecoder || !Thread->LookupCache)) {
+    static std::atomic<unsigned> OffSaid {0}; // off-fix-signs, log only: the walk below faults with the locks held
+    if (OffSaid.fetch_add(1, std::memory_order_relaxed) < 2) {
+      LogMan::Msg::EFmt("[off-fix] a thread without its code caches is asked to drop code, the program can hang here "
+                        "(env.MADEIRA_FEX_INVAL_NULL_THREAD = 1 skips it)");
+    }
+  }
   if (IosInvalNullThreadOn && (!Thread || !Thread->FrontendDecoder || !Thread->LookupCache)) {
     static std::atomic<unsigned> NullN {0};
     if (NullN.fetch_add(1, std::memory_order_relaxed) < 8) {

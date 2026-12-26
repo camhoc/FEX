@@ -426,6 +426,104 @@ ios_ec_jit_xlate_hit:
   ldr x4, [x16, #8]     // Entry.JitBase
   add x9, x4, x23
   b ios_ec_xlate_hit
+
+  // [ec-exit-map] ExitFunctionECJit with the alias entry found through IosAliasMap, one entry pointer per
+  // hashed 64 KB page of the target, instead of the thread's last hit. A thread that calls ntdll, kernelbase
+  // and d3d11 in turn missed its last hit nearly every time and walked the whole table, newest first, to
+  // images registered at start (about 240 entries, 8 instructions each). A pointer read from the map is
+  // tested against the target like any other hint, so a stale or overwritten one only costs the walk.
+  // The IosAliasStats counters are shared by all threads: here every 64th call adds 64 for its kind.
+  // Installed when MADEIRA_FEX_EC_EXIT_MAP is not 0; same contract and clobbers as ExitFunctionECJit.
+.macro IOS_ALIAS_MAP_SLOT idx, base   // idx = slot of the target in x9, base = the map
+  lsr \idx, x9, #16
+  eor \idx, \idx, \idx, lsr #10
+  and \idx, \idx, #1023   // kAliasMapSlots (static_assert in IosJitAlias.cpp)
+  adrp \base, IosAliasMap
+  add \base, \base, #:lo12:IosAliasMap
+.endm
+.global ExitFunctionECMap
+ExitFunctionECMap:
+  ldr x16, [x28, #IOS_FRAME_XP_COUNT]
+  add x16, x16, #1
+  str x16, [x28, #IOS_FRAME_XP_COUNT]
+  tst x16, #63
+  b.eq ios_ec_map_count
+ios_ec_map_counted:
+  ldr x17, [x28, #IOS_FRAME_CPU_AREA]
+  strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  ldr w17, [x28, #IOS_FRAME_SUSPEND_DOORBELL] // *ChpeV2CpuAreaInfo->SuspendDoorbell
+  cbnz w17, ExitFunctionSuspendPoint
+  adrp x16, IosAliasJitSpan
+  add x16, x16, #:lo12:IosAliasJitSpan
+  ldp x17, x4, [x16]    // x17 = lo, x4 = span (0 = fast-out off)
+  sub x23, x9, x17
+  cmp x23, x4
+  b.lo ios_ec_xlate_done // the return half: already a pool address
+  IOS_ALIAS_MAP_SLOT x16, x17
+  ldr x16, [x17, x16, lsl #3]
+  cbz x16, ios_ec_map_walk
+  ldr x23, [x16]        // Entry.PeBase
+  sub x23, x9, x23
+  ldr x4, [x16, #16]    // Entry.Size (0 for a retired slot: always misses)
+  cmp x23, x4
+  b.hs ios_ec_map_walk
+  ldr x4, [x16, #8]     // Entry.JitBase
+  add x9, x4, x23
+  b ios_ec_xlate_done
+ios_ec_map_walk:
+  adrp x17, IosAliasCount
+  ldr w17, [x17, #:lo12:IosAliasCount]
+  adrp x16, IosAliasEntries
+  add x16, x16, #:lo12:IosAliasEntries
+  add x16, x16, x17, lsl #5   // one past the last entry
+ios_ec_map_walk_loop:
+  cbz w17, ios_ec_xlate_miss
+  sub x16, x16, #32
+  sub w17, w17, #1
+  ldr x23, [x16]        // Entry.PeBase
+  sub x23, x9, x23
+  ldr x4, [x16, #16]    // Entry.Size
+  cmp x23, x4
+  b.hs ios_ec_map_walk_loop
+  IOS_ALIAS_MAP_SLOT x4, x17
+  str x16, [x17, x4, lsl #3] // one aligned 8-byte store: a reader sees the old pointer or this one
+  adrp x17, IosAliasStats
+  add x17, x17, #:lo12:IosAliasStats
+  ldr x4, [x17, #24]    // [3] = walks taken by this stub
+  add x4, x4, #1
+  str x4, [x17, #24]
+  ldr x4, [x16, #8]     // Entry.JitBase
+  add x9, x4, x23
+  b ios_ec_xlate_done
+ios_ec_map_count:
+  // Every 64th call of this thread: IosXpFex as ExitFunctionECJit does it, then IosAliasStats.
+  adrp x16, IosXpFex
+  add x16, x16, #:lo12:IosXpFex
+  mov x23, sp
+  ubfx x23, x23, #16, #4
+  add x17, x16, x23, lsl #6
+  add x17, x17, #64
+  mov x4, #64
+  stadd x4, [x17]
+  add x17, x16, #3136
+  mov x4, #1
+  ldadd x4, x23, [x17]
+  and x23, x23, #4095
+  add x17, x16, #3200
+  str x9, [x17, x23, lsl #3]
+  adrp x16, IosAliasJitSpan
+  add x16, x16, #:lo12:IosAliasJitSpan
+  ldp x17, x4, [x16]
+  sub x23, x9, x17
+  cmp x23, x4
+  adrp x16, IosAliasStats
+  add x16, x16, #:lo12:IosAliasStats
+  add x17, x16, #16     // [2] = already in the pool
+  csel x16, x17, x16, lo // else [0] = translated
+  ldr x17, [x16]
+  add x17, x17, #64
+  str x17, [x16]
+  b ios_ec_map_counted
 #endif
 
   // Called into by FEXCore

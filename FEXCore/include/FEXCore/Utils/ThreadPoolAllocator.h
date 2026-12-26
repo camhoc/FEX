@@ -315,6 +315,14 @@ protected:
 
     // Need to allocate a new buffer, couldn't fit
     auto Data = Alloc(Size);
+    if (!Data && !PoolNullGuardEnabled()) {
+      // madeira [off-fix-signs], log only: the caller writes through the null pointer next.
+      static std::atomic<unsigned> OffSaid {0};
+      if (OffSaid.fetch_add(1, std::memory_order_relaxed) < 2) {
+        LogMan::Msg::EFmt("[off-fix] the emulator has no room for a {:#x} byte buffer and goes on without it (env.MADEIRA_FEX_POOL_NULL = 1 frees "
+                          "idle ones and tries again)", Size);
+      }
+    }
     if (!Data && PoolNullGuardEnabled()) {
       // madeira [fex-pool-null]: the address band is full (VirtualAlloc returns nullptr on purpose, ml799). Give back every idle buffer, try once more.
       ReclaimIdleBuffersNow();

@@ -122,6 +122,20 @@ extern "C" bool madeira_fex_codebuf_lockfix;  // FEXCore Core.cpp, fex-codebuf-l
 // MADEIRA fex-smc-crosspage: set by the front ends at process init from MADEIRA_FEX_SMC_CROSSPAGE (default off).
 extern "C" bool madeira_fex_smc_crosspage;
 bool madeira_fex_smc_crosspage = false;
+// madeira [arena-lend]: on a short address map Wine can give the unused top of the arena back to the game, code included.
+// Asked only for a range that lies in the arena, and only where that can happen (the arena below 0x7c00000000).
+static bool IsLentRange(uint64_t Address, uint64_t Size) {
+  if (ios_fex_band_end > 0x7c00000000ULL) {
+    return false;
+  }
+  uintptr_t Lent = 0;
+  constexpr int ProcessWineIosArenaLent = 1012;  // wine/include/winternl.h; past the enum's own range, so not a constexpr of its type
+  if (NtQueryInformationProcess(GetCurrentProcess(), static_cast<PROCESSINFOCLASS>(ProcessWineIosArenaLent), &Lent, sizeof(Lent), nullptr)) {
+    return false;
+  }
+  return Lent && Address + (Size ? Size : 1) > Lent;
+}
+
 static bool IsFexInternalRange(uint64_t Address, uint64_t Size) {
   if (!madeira_fex_codebuf_lockfix || !Address) {
     return false;
@@ -130,7 +144,7 @@ static bool IsFexInternalRange(uint64_t Address, uint64_t Size) {
     return Base != 0 && End > Base && Address >= Base && Address < End &&
            (Size == 0 || Size <= static_cast<uint64_t>(End) - Address);
   };
-  return ContainedIn(ios_fex_band_base, ios_fex_band_end) ||
+  return (ContainedIn(ios_fex_band_base, ios_fex_band_end) && !IsLentRange(Address, Size)) ||
          ContainedIn(ios_fex_jit_pool_rx, ios_fex_jit_pool_end);
 }
 #endif

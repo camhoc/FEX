@@ -42,6 +42,12 @@ struct HostFeatures {
     return ProcessFeatures.SupportsAVX;
   }
 
+  // madeira [vex-unasked]: AVX is not reported to the program, but its AVX instructions run (128-bit emulation).
+  [[nodiscard]]
+  bool RunsUnaskedVEX() const {
+    return ProcessFeatures.RunsUnaskedVEX;
+  }
+
   [[nodiscard]]
   uint32_t DCacheSize() const {
     return 4 << DCacheLineLog2;
@@ -63,7 +69,7 @@ struct HostFeatures {
     uint8_t SupportsSVE128 : 1 {};
     uint8_t SupportsSVE256 : 1 {};
 
-    uint8_t pad : 1 {};
+    uint8_t RunsUnaskedVEX : 1 {}; // madeira [vex-unasked]: changes codegen, so it belongs in this hash
   };
   static_assert(sizeof(ProcessFeaturesHash) == 1);
 

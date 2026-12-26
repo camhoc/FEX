@@ -100,7 +100,7 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
     VEXTable = &FEXCore::X86Tables::VEXTableOps;
     VEXTableGroup = &FEXCore::X86Tables::VEXTableGroupOps;
-  } else if (CTX->HostFeatures.SupportsAVX()) {
+  } else if (CTX->HostFeatures.SupportsAVX() || CTX->HostFeatures.RunsUnaskedVEX()) {
     VEXTable = &FEXCore::X86Tables::VEXTableOps_AVX128;
     VEXTableGroup = &FEXCore::X86Tables::VEXTableGroupOps_AVX128;
   }
@@ -799,6 +799,16 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
     if (!VEXTable) {
       // AVX not enabled.
       return DecodedBlockStatus::INVALID_INST;
+    }
+
+    // madeira [vex-unasked]: say once that the program holds such code. Decoded is not yet executed.
+    if (!CTX->HostFeatures.SupportsAVX()) [[unlikely]] {
+      static std::atomic<bool> Said {false};
+      if (!Said.exchange(true, std::memory_order_relaxed)) {
+        LogMan::Msg::IFmt("[vex-unasked] AVX code in a program that was told there is no AVX, first at 0x{:x}: it runs instead of "
+                          "stopping with c000001d (env.MADEIRA_FEX_VEX_UNASKED = 0 turns this off)",
+                          DecodeInst->PC);
+      }
     }
 
     uint16_t map_select = 1;
