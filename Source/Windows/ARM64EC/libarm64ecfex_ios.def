@@ -9,6 +9,7 @@ EXPORTS
   BTCpu64IosCrashMailerData
   BTCpu64IosDebugRegs
   BTCpu64IosGuestContext
+  BTCpu64IosGuestProtect
   BTCpu64IosRaisePfAf
   BTCpu64IosRipFromHostPC
   BTCpu64IosSetMonoBridge

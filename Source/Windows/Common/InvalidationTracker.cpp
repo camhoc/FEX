@@ -1490,6 +1490,19 @@ void InvalidationTracker::DisableSMCDetection() {
   } while (Query.Size);
 }
 
+ULONG InvalidationTracker::QueryTrappedGuestProtection(uint64_t Address, ULONG Protect, uint64_t* Size) {
+  if (IntervalsLock.HeldByThisThread()) {
+    return 0;
+  }
+  std::shared_lock Lock(IntervalsLock);
+  const auto Query = RWXIntervals.Query(Address);
+  if (SMCDetectionDisabled || !Query.Enclosed || Protect != GetTrapProt(Address)) {
+    return 0;
+  }
+  *Size = Query.Size;
+  return GetUntrapProt(Address);
+}
+
 ULONG InvalidationTracker::GetTrapProt(uint64_t Address) const {
   if (DEPDisabled && DEPPromotedIntervals.Query(Address).Enclosed) {
     return PAGE_READONLY;

@@ -74,6 +74,8 @@ extern "C" char ios_va_log[];
 extern "C" int ios_va_log_len;
 
 extern "C" uint32_t FEX_MadeiraSectionViews; // madeira [section-views], Core.cpp
+extern "C" uint32_t FEX_MadeiraFcwHw;         // madeira [fcw-hw], X87.cpp
+static uint32_t IosVqGuestProt = 0;           // madeira [vq-guest-prot]: 0 not read yet, 1 off, 2 on
 extern "C" uint32_t FEX_MadeiraJitInvalCheck; // madeira [jit-inval], Core.cpp
 extern "C" uint32_t FEX_MadeiraSmcBlock; // madeira [smc-block], Core.cpp
 extern "C" uint32_t FEX_MadeiraVmetaLoadFence; // madeira [vmeta-load-fence], Core.cpp
@@ -2564,6 +2566,18 @@ NTSTATUS ProcessInit() {
       InvalidationTracker->RWXDowngrade = true;
       LogMan::Msg::EFmt("[fex-rwx-downgrade] rev=fex-rwx-downgrade-1 on for {} (MADEIRA_FEX_RWX_DOWNGRADE=0 turns it off)", AppConfigName);
     }
+    // madeira [vq-guest-prot] and [fcw-hw]: the same kind of list
+    auto ListedHere = [](const char* Var) {
+      const char* Names = getenv(Var);
+      return Names && (!strcmp(Names, "1") || IosNameInList(Names, AppConfigName.c_str()));
+    };
+    IosVqGuestProt = ListedHere("MADEIRA_VQ_GUEST_PROT") ? 2 : 1;
+    FEX_MadeiraFcwHw = ListedHere("MADEIRA_FEX_FCW_HW");
+    if (IosVqGuestProt == 2 || FEX_MadeiraFcwHw) {
+      LogMan::Msg::EFmt("[vq-guest-prot] rev=vq-guest-prot-1 {} | [fcw-hw] rev=fcw-hw-1 {} for {} (MADEIRA_VQ_GUEST_PROT=0, "
+                        "MADEIRA_FEX_FCW_HW=0 turn them off)",
+                        IosVqGuestProt == 2 ? "on" : "off", FEX_MadeiraFcwHw ? "on" : "off", AppConfigName);
+    }
   }
 #endif
   {
@@ -3917,6 +3931,18 @@ extern "C" uint32_t BTCpu64IosRaisePfAf(uint64_t Pc, uint64_t Sp) {
  * Op 0: read State into Regs. Op 1: write Regs into State, first invalidating cached blocks at
  * old/new instruction-breakpoint addresses (same logic as the disabled upstream block). Returns 1
  * when done, 0 when there is no emulator thread state yet. */
+// MADEIRA [vq-guest-prot]: the program's own protection of a page FEX write-protects, 0 when FEX doesn't.
+// Address 0 asks for the switch instead: 0 not read yet, 1 off, 2 on.
+extern "C" uint32_t BTCpu64IosGuestProtect(uint64_t Address, uint32_t Protect, uint64_t* Size) {
+  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed)) {
+    return 0;
+  }
+  if (!Address) {
+    return IosVqGuestProt;
+  }
+  return InvalidationTracker->QueryTrappedGuestProtection(Address, Protect, Size);
+}
+
 extern "C" uint32_t BTCpu64IosDebugRegs(uint32_t Op, uint64_t* Regs) {
   auto* Thread = CurrentThreadStateOrNull();
   if (!Thread || !Regs) {

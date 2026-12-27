@@ -118,6 +118,9 @@ public:
   // Unprotects any RWX intervals in the input interval and invalidates code
   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.
   bool BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size);
+  // MADEIRA [vq-guest-prot]: if `Address` has the write trap's protection `Protect` inside an RWX interval, returns the
+  // guest's own protection and stores the bytes up to that interval's end in `Size`. Otherwise returns 0.
+  ULONG QueryTrappedGuestProtection(uint64_t Address, ULONG Protect, uint64_t* Size);
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
 

@@ -20,6 +20,10 @@ $end_info$
 #include <stddef.h>
 #include <stdint.h>
 
+extern "C" {
+uint32_t FEX_MadeiraFcwHw = 0; // MADEIRA [fcw-hw], see ReconstructFCW_Helper
+}
+
 namespace FEXCore::IR {
 class OrderedNode;
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
@@ -370,6 +374,18 @@ Ref OpDispatchBuilder::GetX87FTW_Helper() {
   return _Xor(OpSize::i32Bit, X, Constant(0xffff));
 }
 
+// MADEIRA [fcw-hw] (env MADEIRA_FEX_FCW_HW = program names, or 1 for all; unset or 0 = off; set by ProcessInit). x87 hardware reads bit 6 of the control
+// word as one and bits 7, 13, 14 and 15 as zero, whatever was loaded; FEX gave back the word as loaded. The word is
+// still kept as loaded, only FNSTCW, FNSTENV, FNSAVE, FXSAVE and XSAVE show the hardware's answer.
+// After athei/FEX 9cdd76c "FEXCore, Windows: Read the x87 control word as hardware does", Alexander Theissen, MIT.
+Ref OpDispatchBuilder::ReconstructFCW_Helper() {
+  Ref FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+  if (!FEX_MadeiraFcwHw) {
+    return FCW;
+  }
+  return _Or(OpSize::i32Bit, _And(OpSize::i32Bit, FCW, Constant(0x1f3f)), Constant(0x0040));
+}
+
 void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
 
 
@@ -400,7 +416,7 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
   Mem = AppendSegmentOffset(Mem, Op->Flags);
 
   {
-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    auto FCW = ReconstructFCW_Helper();
     _StoreMemGPR(Size, Mem, FCW, Size);
   }
 
@@ -512,7 +528,7 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
   Ref Top = GetX87Top();
   {
-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    auto FCW = ReconstructFCW_Helper();
     _StoreMemGPR(Size, Mem, FCW, Size);
   }
 
@@ -637,8 +653,7 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
 
 // Load / Store Control Word
 void OpDispatchBuilder::X87FSTCW(OpcodeArgs) {
-  auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
-  StoreResultGPR(Op, FCW);
+  StoreResultGPR(Op, ReconstructFCW_Helper());
 }
 
 void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {

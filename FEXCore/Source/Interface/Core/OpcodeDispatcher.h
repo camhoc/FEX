@@ -776,6 +776,7 @@ public:
     }();
     return On;
   }
+  Ref ReconstructFCW_Helper(); // MADEIRA [fcw-hw]
   Ref ReconstructFSW_Helper(Ref T = nullptr);
   // Returns new x87 stack top from FSW.
   Ref ReconstructX87StateFromFSW_Helper(Ref FSW);
