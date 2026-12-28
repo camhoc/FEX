@@ -136,6 +136,11 @@ public:
   void HandleDataSectionUnmap(uint64_t Address);
   bool IsSharedSectionPage(uint64_t Address);
 
+  /* MADEIRA [section-parts]: true = two views of one section only count as sharing where they map the same bytes of it.
+   * A program that maps its image piece by piece from one section has no byte mapped twice, so no write through another
+   * view can change its code. Set once, before the first thread runs, from env.MADEIRA_FEX_SECTION_PARTS (ARM64EC/Module.cpp). */
+  bool SectionParts {false};
+
 private:
 #if !defined(ARCHITECTURE_arm64ec)
   // Lazy DEP-off promotion under a guest window: registers [Address's committed region] as
@@ -230,7 +235,12 @@ private:
     HANDLE Section;
     uint64_t Group;
     bool Shared;
+    uint64_t Offset; // of Base in the section
   };
+  // MADEIRA [section-parts]: can a write through one of these two views change what the other one shows?
+  bool SectionViewsMeet(const SectionView& A, const SectionView& B) const {
+    return A.Group == B.Group && (!SectionParts || (A.Offset < B.Offset + B.Size && B.Offset < A.Offset + A.Size));
+  }
   TrackerVector<SectionView> SectionViews;        // Protected by IntervalsLock
   uint64_t NextSectionGroup {1};                  // Protected by IntervalsLock
   std::atomic<uint32_t> SharedSectionViewCount {0}; // fast path for IsSharedSectionPage

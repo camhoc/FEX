@@ -189,6 +189,10 @@ static std::atomic<uint64_t> MadeiraVmetaOutsideCount {0};
  * frontend (Module.cpp) which owns the thread registry. extern "C" so the
  * cross-layer reference has no namespace in its linkage name. */
 extern "C" void IosMaybeSweepCodeBuffers(FEXCore::Core::InternalThreadState* CallerThread);
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern "C" uint32_t FEX_MadeiraOw2Watch; // madeira [ow2-watch], Module.cpp
+extern "C" void FEX_MadeiraOw2WatchLook(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+#endif
 extern "C" bool MadeiraKuserHotPage(uint64_t Address);  // [kuser-hot], OpcodeDispatcher.cpp
 #else
 static bool MadeiraKuserHotPage(uint64_t) {
@@ -2095,6 +2099,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
 #if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (__atomic_load_n(&FEX_MadeiraOw2Watch, __ATOMIC_ACQUIRE)) [[unlikely]] { // madeira [ow2-watch]
+    FEX_MadeiraOw2WatchLook(Frame, GuestRIP);
+  }
   /* iOS-Madeira bo3-ring-at (Black Ops III, Nov 21): its main thread ends up in a closed
    * 41-state loop (read from a mid-run [block-ring] sample), so what matters is the code that
    * ran just BEFORE the loop started. env.MADEIRA_BLOCK_RING_AT = <hex RVA in the main exe>

@@ -1106,7 +1106,7 @@ void InvalidationTracker::RecountSharedSectionViewsLocked() {
   for (auto& View : SectionViews) {
     View.Shared = false;
     for (const auto& Other : SectionViews) {
-      if (&Other != &View && Other.Group == View.Group) {
+      if (&Other != &View && SectionViewsMeet(View, Other)) {
         View.Shared = true;
         break;
       }
@@ -1131,6 +1131,7 @@ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address,
   TrackerVector<std::pair<uint64_t, uint64_t>> Recheck;
   uint64_t Group = 0;
   bool Joined = false;
+  bool Apart = false; // [section-parts]: the section has other views, none of them of these bytes
   {
     std::unique_lock Lock(IntervalsLock);
     // A view whose unmap was not seen cannot overlap a new one.
@@ -1148,18 +1149,22 @@ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address,
         break;
       }
     }
-    if (Group) {
-      Joined = true;
+    const bool Known = Group != 0;
+    if (!Known) {
+      Group = NextSectionGroup++;
+    }
+    const SectionView New {Base, AlignedSize, Dup, Group, false, Offset - (Address - Base)};
+    if (Known) {
       // Code already translated from the other views ran unchecked: translate it again with the checks.
       for (const auto& View : SectionViews) {
-        if (View.Group == Group) {
+        if (SectionViewsMeet(View, New)) {
+          Joined = true;
           Recheck.emplace_back(View.Base, View.Size);
         }
       }
-    } else {
-      Group = NextSectionGroup++;
+      Apart = !Joined;
     }
-    SectionViews.push_back({Base, AlignedSize, Dup, Group, false});
+    SectionViews.push_back(New);
     RecountSharedSectionViewsLocked();
   }
   for (auto Handle : Stale) {
@@ -1168,7 +1173,9 @@ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address,
   static std::atomic<uint32_t> LogCount {0};
   if (LogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
     LogMan::Msg::EFmt("[section-views] view {:#x}+{:#x} offset={:#x} group={} {}{}", Base, AlignedSize, Offset, Group,
-                      Joined ? "SHARES its section with another view: its code is checked per instruction" : "first view of its section",
+                      Joined ? "SHARES its section with another view: its code is checked per instruction" :
+                      Apart  ? "another part of its section, no byte mapped twice: not checked" :
+                               "first view of its section",
                       (Joined && NoInvalidate) ? " (earlier code not dropped: compile lock held by this thread)" : "");
   }
   if (!NoInvalidate) {

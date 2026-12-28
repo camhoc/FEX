@@ -1893,6 +1893,38 @@ int64_t WriteOffset = 0;
 static bool IosSmcSimdDecline = true;
 static std::atomic<uint64_t> IosSmcSimdDeclineCount {0};
 
+/* madeira [smc-values] rev=smc-values-1, LOG ONLY: what a store into translated code was about to write. Fallout 76 keeps
+ * its functions encrypted and decrypts them in place. The second time it did so for the one at 0x1420e12a5, the first 16 of
+ * the 48 bytes came out wrong and ran ("privileged instruction at 1420E12A6"). The copy (vcruntime140 14.42 memcpy) loads
+ * the head into both ymm0 and ymm1 before its first store faults here. In that line:
+ *   v0 = v1 = the bytes that later crash: they were wrong before the fault, so the decryption went wrong;
+ *   v0 = v1, but other bytes crash: the register changed between the fault and the retry.
+ * The integer stores that encrypt the function again go through here too (x = the value written).
+ * On for Fallout 76's two programs, first 400 lines. env.MADEIRA_FEX_SMC_VALUES = 0 turns it off, 1 on for any game. */
+static bool IosSmcValues = false;
+
+static void IosSmcValuesLog(const ARM64_NT_CONTEXT& Context, uint64_t FaultAddress) {
+  static std::atomic<uint32_t> Lines {0};
+  if (!IosSmcValues || Lines.load(std::memory_order_relaxed) >= 400) {
+    return;
+  }
+  const uint32_t N = Lines.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t Instr = __atomic_load_n(reinterpret_cast<const uint32_t*>(Context.Pc), __ATOMIC_ACQUIRE);
+  const uint32_t Rt = Instr & 0x1f;
+  uint64_t V[3][2] {};
+  memcpy(V[0], &Context.V[0], 16);
+  memcpy(V[1], &Context.V[1], 16);
+  memcpy(V[2], &Context.V[Rt], 16);
+  // The page was readable code a moment ago; never read past its end.
+  uint64_t Old[2] {};
+  const uint64_t Room = 0x1000 - (FaultAddress & 0xfff);
+  memcpy(Old, reinterpret_cast<const void*>(FaultAddress), Room < sizeof(Old) ? Room : sizeof(Old));
+  LogMan::Msg::EFmt("[smc-values] #{} pc={:X} insn={:08X} fault={:X} memory={:016X} {:016X} x{}={:016X} v{}={:016X} {:016X} "
+                    "v0={:016X} {:016X} v1={:016X} {:016X} (low half first) rev=smc-values-1",
+                    N, Context.Pc, Instr, FaultAddress, Old[0], Old[1], Rt, Rt < 31 ? Context.X[Rt] : 0, Rt, V[2][0], V[2][1],
+                    V[0][0], V[0][1], V[1][0], V[1][1]);
+}
+
 static bool IosSmcSimdStoreDecline(const ARM64_NT_CONTEXT& Context, uint64_t FaultAddress) {
   if (!IosSmcSimdDecline) {
     return false;
@@ -2155,6 +2187,14 @@ NTSTATUS ProcessInit() {
    * entry, 32 KB per thread). Turn it on for Overwatch.exe only, unless MADEIRA_EC_CRASHMAILER_DUMP=0 or
    * MADEIRA_BLOCK_RING=0; every other game is unchanged. Must run before the first thread and the first block. */
   {
+    /* madeira [smc-values]: log only, on for Fallout 76 (Steam and Xbox app copies). */
+    const char* ValuesOpt = getenv("MADEIRA_FEX_SMC_VALUES");
+    IosSmcValues = ValuesOpt && *ValuesOpt ? strcmp(ValuesOpt, "0") != 0
+                                           : _stricmp(HistoryName.c_str(), "Fallout76.exe") == 0 ||
+                                               _stricmp(HistoryName.c_str(), "Project76_GamePass.exe") == 0;
+    if (IosSmcValues) {
+      LogMan::Msg::IFmt("[smc-values] on for {} (env.MADEIRA_FEX_SMC_VALUES = 0 turns it off)", AppConfigName);
+    }
     const char* CmOpt = getenv("MADEIRA_EC_CRASHMAILER_DUMP");
     const char* RingOpt = getenv("MADEIRA_BLOCK_RING");
     /* madeira [halo-mcc-exit-ring] rev=halo-mcc-exit-ring-1 LOG ONLY: Halo MCC's MCC-Win64-Shipping.exe quits itself with
@@ -2566,6 +2606,13 @@ NTSTATUS ProcessInit() {
       InvalidationTracker->RWXDowngrade = true;
       LogMan::Msg::EFmt("[fex-rwx-downgrade] rev=fex-rwx-downgrade-1 on for {} (MADEIRA_FEX_RWX_DOWNGRADE=0 turns it off)", AppConfigName);
     }
+    /* madeira [section-parts] (InvalidationTracker.h): the same kind of list, but unset means Overwatch.exe, whose
+     * protection maps its 33 MB of code piece by piece from one section. */
+    const char* Parts = getenv("MADEIRA_FEX_SECTION_PARTS");
+    if (!strcmp(Parts ? Parts : "", "1") || IosNameInList(Parts ? Parts : "Overwatch.exe", AppConfigName.c_str())) {
+      InvalidationTracker->SectionParts = true;
+      LogMan::Msg::EFmt("[section-parts] rev=ow2-section-parts-1 on for {} (MADEIRA_FEX_SECTION_PARTS=0 turns it off)", AppConfigName);
+    }
     // madeira [vq-guest-prot] and [fcw-hw]: the same kind of list
     auto ListedHere = [](const char* Var) {
       const char* Names = getenv(Var);
@@ -2915,6 +2962,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
          * unchanged. ⚠️ An ALIGNED store trapped by SMC would still loop — not observed,
          * and it would need a different fix rather than a wider net here. */
         const uint64_t SmcPc = NativeContext->Pc;
+        IosSmcValuesLog(*NativeContext, FaultAddress);   /* madeira [smc-values]: before anything below changes the context */
 
         /* ml1018: A BYTE RELEASE STORE MUST NEVER ENTER THE BACKPATCHER.
          *
@@ -4016,6 +4064,147 @@ struct IosCmFexExc {
 };
 static_assert(sizeof(IosCmFexThread) == 8 * 62 && sizeof(IosCmFexExc) == 816, "mirrored in signal_arm64ec.c");
 
+/* madeira [ow2-watch] rev=ow2-watch-2. LOG ONLY, armed by ntdll's [ow2-quit-trace] and by nothing else (Overwatch, 0.3.29 log of
+ * Dec 27: the number 304 is stored between two calls that trace sees, and a thread's ring holds about a millisecond, so the thread that
+ * stored it is not known). A block is compiled the first time it runs, on the thread that runs it. So CompileBlock looks for two things,
+ * each once: the first block of the function that stores the number (its return address names the check that called it), and, in case
+ * something else stores it, the first compile that finds the number changed. It only reads. Off: env.MADEIRA_EC_EXIT_HINT_TRACE = 0. */
+struct IosOw2WatchArgs { // mirrored in signal_arm64ec.c
+  uint64_t Fn, Number, ViewStart, ViewEnd;
+  uint32_t None, Pad;
+};
+static IosOw2WatchArgs IosOw2Watch;
+static uint64_t IosOw2WatchFnJit;
+static std::atomic<uint32_t> IosOw2WatchDone {0};
+extern "C" uint32_t FEX_MadeiraOw2Watch = 0; // read by Core.cpp before every compile, 0 = nothing to look for
+
+static size_t IosOw2Read(uint64_t Addr, void* Out, size_t Len) {
+  SIZE_T Got = 0;
+  if (Exception::IosAssertUnsafe(Addr, Len) ||
+      Exception::NtReadVirtualMemory(NtCurrentProcess(), reinterpret_cast<const void*>(Addr), Out, Len, &Got) != 0) {
+    return 0;
+  }
+  return Got;
+}
+
+static void IosOw2Bytes(const char* What, int64_t Index, uint64_t Addr, size_t Len) {
+  static const char Digits[] = "0123456789abcdef";
+  uint8_t Buf[256];
+  char Hex[sizeof(Buf) * 2 + 1];
+  Len = Len > sizeof(Buf) ? sizeof(Buf) : Len;
+  const size_t Got = IosOw2Read(Addr, Buf, Len);
+  for (size_t i = 0; i < Got; i++) {
+    Hex[i * 2] = Digits[Buf[i] >> 4];
+    Hex[i * 2 + 1] = Digits[Buf[i] & 15];
+  }
+  Hex[Got * 2] = 0;
+  LogMan::Msg::EFmt("[ow2-watch] {} {} {:x}: {}", What, Index, Addr, Got ? static_cast<const char*>(Hex) : "not read");
+}
+
+static void IosOw2WatchDump(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+  const auto& G = Frame->State.gregs;
+  uint64_t Stack[192] {};
+  const uint64_t Rsp = G[4];
+  LogMan::Msg::EFmt("[ow2-watch] regs rax={:x} rcx={:x} rdx={:x} rbx={:x} rsp={:x} rbp={:x} rsi={:x} rdi={:x} r8={:x} r9={:x} r10={:x} "
+                    "r11={:x} r12={:x} r13={:x} r14={:x} r15={:x}",
+                    G[0], G[1], G[2], G[3], G[4], G[5], G[6], G[7], G[8], G[9], G[10], G[11], G[12], G[13], G[14], G[15]);
+  size_t Words = 0; // a stack can end within the 192
+  for (; Words < 192 && IosOw2Read(Rsp + Words * 8, &Stack[Words], 64) == 64; Words += 8) {}
+  for (size_t i = 0; i + 4 <= Words; i += 4) {
+    LogMan::Msg::EFmt("[ow2-watch] stack +{:x}: {:x} {:x} {:x} {:x}", i * 8, Stack[i], Stack[i + 1], Stack[i + 2], Stack[i + 3]);
+  }
+  for (size_t i = 0, Shown = 0; i < Words && Shown < 24; i++) { // the callers: 128 bytes before and after each address of that code
+    if (Stack[i] >= IosOw2Watch.ViewStart + 128 && Stack[i] < IosOw2Watch.ViewEnd) {
+      IosOw2Bytes("caller at stack word", static_cast<int64_t>(i), Stack[i] - 128, 256);
+      Shown++;
+    }
+  }
+  // the whole neighbourhood of the first six callers, so what the check compares can be read without another run
+  for (size_t i = 0, Shown = 0; i < Words && Shown < 6; i++) {
+    if (Stack[i] < IosOw2Watch.ViewStart + 0x2000 || Stack[i] + 0x800 > IosOw2Watch.ViewEnd) {
+      continue;
+    }
+    bool Near = false;
+    for (size_t j = 0; j < i; j++) {
+      Near |= Stack[j] >= Stack[i] - 0x800 && Stack[j] < Stack[i] + 0x400;
+    }
+    for (uint64_t A = Stack[i] - 0x2000; !Near && A < Stack[i] + 0x800; A += 256) {
+      IosOw2Bytes("code of caller", static_cast<int64_t>(i), A, 256);
+    }
+    Shown += !Near;
+  }
+  // what the registers and the stack point at: the values it compared
+  for (size_t i = 0, Shown = 0; i < 16 + Words && Shown < 80; i++) {
+    const uint64_t P = i < 16 ? G[i] : Stack[i - 16];
+    if (P < 0x10000 || P >> 47 || (P >= IosOw2Watch.ViewStart && P < IosOw2Watch.ViewEnd) || (P >= Rsp && P < Rsp + Words * 8)) {
+      continue;
+    }
+    if (!Exception::IosAssertUnsafe(P, 64)) {
+      IosOw2Bytes(i < 16 ? "data of register" : "data of stack word", static_cast<int64_t>(i < 16 ? i : i - 16), P, 64);
+      Shown++;
+    }
+  }
+  const uint64_t* Ring = Frame->IosBlockRing;
+  if (!Ring) {
+    LogMan::Msg::EFmt("[ow2-watch] no block ring");
+    return;
+  }
+  const uint64_t N = Ring[-1];
+  const uint64_t Next = Ring[0] & (N - 1);
+  constexpr uint32_t Count = 2048, PerLine = 16, MaxCode = 1000;
+  for (uint32_t Back = Count; Back; Back -= PerLine) {
+    char Line[PerLine * 14 + 1];
+    size_t o = 0;
+    for (uint32_t k = 0; k < PerLine; k++) {
+      const uint64_t Ent = Ring[1 + ((Next + N - Back + k) & (N - 1))];
+      o += snprintf(Line + o, sizeof(Line) - o, " %llx", static_cast<unsigned long long>(IosJitReverseTranslate(Ent & 0xffffffffffffULL)));
+    }
+    LogMan::Msg::EFmt("[ow2-watch] blocks -{}:{}", Back, static_cast<const char*>(Line));
+  }
+  static uint64_t Seen[MaxCode]; // one dump at a time, see below
+  uint32_t NSeen = 0;
+  for (uint32_t Back = 1; Back <= N && NSeen < MaxCode; Back++) { // the whole ring, newest first
+    const uint64_t Ent = Ring[1 + ((Next + N - Back) & (N - 1))];
+    const uint64_t Rip = IosJitReverseTranslate(Ent & 0xffffffffffffULL);
+    bool Dup = !Ent;
+    for (uint32_t j = 0; j < NSeen && !Dup; j++) {
+      Dup = Seen[j] == Rip;
+    }
+    if (!Dup) {
+      Seen[NSeen++] = Rip;
+      IosOw2Bytes("block", -static_cast<int64_t>(Back), Rip, Ent >> 48 ? Ent >> 48 : 16);
+    }
+  }
+  LogMan::Msg::EFmt("[ow2-watch] end, rip {:x}", GuestRIP);
+}
+
+extern "C" void FEX_MadeiraOw2WatchLook(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+  if (GuestRIP == IosOw2Watch.Fn || GuestRIP == IosOw2WatchFnJit) {
+    if (!(IosOw2WatchDone.fetch_or(1) & 1)) {
+      LogMan::Msg::EFmt("[ow2-watch] thread {:x} runs the function {:x} for the first time", GetCurrentThreadId(), IosOw2Watch.Fn);
+      IosOw2WatchDump(Frame, GuestRIP);
+      IosOw2WatchDone.fetch_or(4);
+    }
+    return;
+  }
+  uint32_t Number = 0;
+  SIZE_T Got = 0;
+  if (Exception::NtReadVirtualMemory(NtCurrentProcess(), reinterpret_cast<const void*>(IosOw2Watch.Number), &Number, sizeof(Number), &Got) != 0 ||
+      Got != sizeof(Number) || Number == IosOw2Watch.None) {
+    return;
+  }
+  const uint32_t Was = IosOw2WatchDone.fetch_or(2);
+  if (Was & 2) {
+    return;
+  }
+  __atomic_store_n(&FEX_MadeiraOw2Watch, 0, __ATOMIC_RELEASE);
+  LogMan::Msg::EFmt("[ow2-watch] number {:x} seen by thread {:x} as it compiles {:x}; the function had {}", Number ^ IosOw2Watch.None,
+                    GetCurrentThreadId(), GuestRIP, Was & 1 ? "run" : "NOT run: something else stored it");
+  if (!Was) {
+    IosOw2WatchDump(Frame, GuestRIP);
+  }
+}
+
 extern "C" uint32_t BTCpu64IosCrashMailerData(uint32_t Op, void* Buf, uint32_t Size) {
   if (!Buf || !Exception::IosCrashMailerOn()) {
     return 0;
@@ -4046,6 +4235,16 @@ extern "C" uint32_t BTCpu64IosCrashMailerData(uint32_t Op, void* Buf, uint32_t S
     T->Dr[5] = State.Dr7;
     T->RingSeq = Exception::IosAssertRingSeq.load(std::memory_order_relaxed);
     T->BlockRing = reinterpret_cast<uint64_t>(Thread->CurrentFrame->IosBlockRing);
+    return 1;
+  }
+  if (Op == 2) { // madeira [ow2-watch]
+    if (Size != sizeof(IosOw2WatchArgs) || FEX_MadeiraOw2Watch || IosOw2WatchDone.load()) {
+      return 0;
+    }
+    memcpy(&IosOw2Watch, Buf, sizeof(IosOw2Watch));
+    IosOw2WatchFnJit = IosJitTranslate(IosOw2Watch.Fn);
+    __atomic_store_n(&FEX_MadeiraOw2Watch, 1, __ATOMIC_RELEASE);
+    LogMan::Msg::EFmt("[ow2-watch] rev=ow2-watch-2 looks for {:x} ({:x}) and the number at {:x}", IosOw2Watch.Fn, IosOw2WatchFnJit, IosOw2Watch.Number);
     return 1;
   }
   if (Op == 1) {
